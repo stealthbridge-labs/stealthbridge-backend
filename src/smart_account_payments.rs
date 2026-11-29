@@ -23,6 +23,7 @@
 
 use crate::{
     customer_ciphertext_vault::authorize_account_request,
+    payment_lifecycle::{self as lifecycle, Replay, Transition},
     relayer::{self, RelayError},
     server::AppState,
     wallet,
@@ -562,7 +563,13 @@ pub struct PendingPayment {
     pub tx_hash: Option<String>,
     pub expiration_ledger: i64,
     pub updated_at_unix: i64,
+    /// Ledger at broadcast (lifecycle schema only). Bounds "not included".
+    pub submitted_ledger: Option<i64>,
 }
+
+/// Sentinel from [`next_state`]: the RPC history no longer covers the
+/// submission, so the outcome is unknown and must be backfilled.
+pub const NEEDS_BACKFILL: &str = "NEEDS_BACKFILL";
 
 /// Next state for an unfinished payment, derived only from chain evidence and
 /// time. `None` = nothing to change yet.
@@ -607,7 +614,14 @@ pub fn next_state(
                 Some("NOT_FOUND")
                     if now_unix > p.updated_at_unix + relayer::TX_VALIDITY_SECS + 60 =>
                 {
-                    Some(("failed", None, Some("NOT_INCLUDED")))
+                    // "Not found" proves non-inclusion only while the RPC's
+                    // retained history still covers the submission ledger.
+                    match (p.submitted_ledger, res["oldestLedger"].as_i64()) {
+                        (Some(sub), Some(oldest)) if oldest > sub => {
+                            Some(("submitted", None, Some(NEEDS_BACKFILL)))
+                        }
+                        _ => Some(("failed", None, Some("NOT_INCLUDED"))),
+                    }
                 }
                 _ => None,
             }
@@ -616,7 +630,33 @@ pub fn next_state(
     }
 }
 
-const PENDING_COLUMNS: &str = "id,contract_address,destination,asset_contract,amount_stroops,auth_nonce,status,tx_hash,expiration_ledger,updated_at_unix";
+const PENDING_COLUMNS: &str = "p.id,p.contract_address,p.destination,p.asset_contract,p.amount_stroops,p.auth_nonce,p.status,p.tx_hash,p.expiration_ledger,p.updated_at_unix";
+
+/// Unfinished payments, oldest first; `account` limits it to one customer.
+pub async fn load_pending(
+    db: &sqlx::PgPool,
+    account: Option<&str>,
+    limit: i64,
+) -> Result<Vec<PendingPayment>, sqlx::Error> {
+    let (ledger, join) = if lifecycle::schema_ready(db).await {
+        (
+            "l.submitted_ledger",
+            "LEFT JOIN payment_lifecycle l ON l.payment_id=p.id",
+        )
+    } else {
+        ("NULL::BIGINT AS submitted_ledger", "")
+    };
+    let rows = sqlx::query(&format!(
+        "SELECT {PENDING_COLUMNS},{ledger} FROM account_smart_account_payments p {join}
+          WHERE p.status IN ('prepared','submitting','submitted') AND ($1::TEXT IS NULL OR p.account_address=$1)
+          ORDER BY p.updated_at_unix ASC LIMIT $2"
+    ))
+    .bind(account)
+    .bind(limit)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.iter().map(pending_from_row).collect())
+}
 
 fn pending_from_row(r: &sqlx::postgres::PgRow) -> PendingPayment {
     PendingPayment {
@@ -630,12 +670,20 @@ fn pending_from_row(r: &sqlx::postgres::PgRow) -> PendingPayment {
         tx_hash: r.get("tx_hash"),
         expiration_ledger: r.get("expiration_ledger"),
         updated_at_unix: r.get("updated_at_unix"),
+        submitted_ledger: r.get("submitted_ledger"),
     }
 }
 
-/// Advances unfinished payments. Writes are guarded by the current status so
-/// concurrent reconcilers (customer reads, the scheduled job) cannot fight.
-pub async fn reconcile(state: &AppState, db: &sqlx::PgPool, rows: Vec<PendingPayment>) -> usize {
+/// Advances unfinished payments from chain evidence and time. Every change
+/// is a guarded [`lifecycle::transition`] (with its outbox event), so
+/// concurrent observers (the worker, the scheduler, a customer read) cannot
+/// fight or emit twice. `observer` records who saw the evidence.
+pub async fn reconcile(
+    state: &AppState,
+    db: &sqlx::PgPool,
+    rows: Vec<PendingPayment>,
+    observer: &'static str,
+) -> usize {
     let latest = latest_ledger(state).await.ok();
     let mut changed = 0;
     for p in rows {
@@ -649,23 +697,44 @@ pub async fn reconcile(state: &AppState, db: &sqlx::PgPool, rows: Vec<PendingPay
         let Some((next, ledger, code)) = next_state(&p, latest, observed.as_ref(), now()) else {
             continue;
         };
-        let updated = sqlx::query(
-            "UPDATE account_smart_account_payments SET status=$2, ledger=COALESCE($3, ledger), error_code=$4, updated_at_unix=$5
-             WHERE id=$1 AND status=$6",
-        )
-        .bind(p.id)
-        .bind(next)
-        .bind(ledger)
-        .bind(code)
-        .bind(now())
-        .bind(&p.status)
-        .execute(db)
-        .await;
-        if matches!(updated, Ok(r) if r.rows_affected() == 1) {
+        let applied = if code == Some(NEEDS_BACKFILL) {
+            lifecycle::flag_backfill(db, p.id, now()).await
+        } else {
+            lifecycle::transition(
+                db,
+                Transition {
+                    id: p.id,
+                    from: &p.status,
+                    to: next,
+                    ledger,
+                    error_code: code,
+                    observer: Some(observer),
+                    ..Default::default()
+                },
+                now(),
+            )
+            .await
+        };
+        if matches!(applied, Ok(true)) {
             changed += 1;
         }
     }
     changed
+}
+
+/// One observation pass over unfinished payments (used by the worker).
+pub async fn observe_once(
+    state: &AppState,
+    db: &sqlx::PgPool,
+    observer: &'static str,
+) -> (usize, usize) {
+    match load_pending(db, None, 100).await {
+        Ok(rows) => {
+            let scanned = rows.len();
+            (scanned, reconcile(state, db, rows, observer).await)
+        }
+        Err(_) => (0, 0),
+    }
 }
 
 /// `GET /internal/payments/reconcile` for a scheduler. Bearer token from
@@ -697,18 +766,12 @@ pub async fn reconcile_job(State(state): State<Arc<AppState>>, headers: HeaderMa
     let Some(db) = state.db.as_ref() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let rows = match sqlx::query(&format!(
-        "SELECT {PENDING_COLUMNS} FROM account_smart_account_payments
-         WHERE status IN ('prepared','submitting','submitted') ORDER BY updated_at_unix ASC LIMIT 50"
-    ))
-    .fetch_all(db)
-    .await
-    {
-        Ok(r) => r.iter().map(pending_from_row).collect::<Vec<_>>(),
+    let rows = match load_pending(db, None, 50).await {
+        Ok(r) => r,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
     let scanned = rows.len();
-    let changed = reconcile(&state, db, rows).await;
+    let changed = reconcile(&state, db, rows, "scheduler").await;
     reply(
         json!({"scanned": scanned, "changed": changed}),
         StatusCode::OK,
@@ -748,6 +811,10 @@ pub enum PaymentAction {
         destination: String,
         asset: String,
         amount_stroops: i64,
+        /// Client-chosen key: retrying the same request returns the same
+        /// payment; reusing it for a different request is refused.
+        #[serde(default)]
+        idempotency_key: Option<String>,
     },
     Submit {
         id: Uuid,
@@ -813,6 +880,64 @@ struct PrepareRequest {
     destination: String,
     asset: String,
     amount: i64,
+    idempotency_key: Option<String>,
+}
+
+/// The response for a replayed idempotency key: the same payment. While it
+/// is still awaiting authorisation the same challenge is returned, so a
+/// retried client signs exactly what it would have signed the first time.
+async fn replay_response(
+    db: &sqlx::PgPool,
+    account: &str,
+    id: Uuid,
+    owned: &OwnedAccount,
+) -> Response {
+    let row = sqlx::query(
+        "SELECT id,status,contract_address,destination,asset,asset_contract,amount_stroops,network_passphrase,
+                auth_entry_xdr,expiration_ledger,fee_estimate_stroops,tx_hash,ledger,error_code
+           FROM account_smart_account_payments WHERE id=$1 AND account_address=$2",
+    )
+    .bind(id)
+    .bind(account)
+    .fetch_optional(db)
+    .await;
+    let Ok(Some(r)) = row else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let status: String = r.get("status");
+    let mut body = json!({
+        "id": id,
+        "status": status,
+        "replayed": true,
+        "contract_address": r.get::<String,_>("contract_address"),
+        "destination": r.get::<String,_>("destination"),
+        "asset": r.get::<String,_>("asset"),
+        "asset_contract": r.get::<String,_>("asset_contract"),
+        "amount_stroops": r.get::<i64,_>("amount_stroops"),
+        "fee_estimate_stroops": r.get::<i64,_>("fee_estimate_stroops"),
+        "tx_hash": r.get::<Option<String>,_>("tx_hash"),
+        "ledger": r.get::<Option<i64>,_>("ledger"),
+        "error_code": r.get::<Option<String>,_>("error_code"),
+    });
+    if status == "prepared" {
+        let passphrase: String = r.get("network_passphrase");
+        let entry = decode_xdr::<SorobanAuthorizationEntry>(
+            &r.get::<String, _>("auth_entry_xdr"),
+            16 * 1024,
+        );
+        let Some((preimage, payload)) = entry.and_then(|e| authorization_preimage(&e, &passphrase))
+        else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        body["network_passphrase"] = json!(passphrase);
+        body["expiration_ledger"] = json!(r.get::<i64, _>("expiration_ledger"));
+        body["fee_payer"] = json!("stealthbridge-relayer");
+        body["authorization_preimage_xdr"] = json!(relayer::b64(&preimage));
+        body["challenge"] = json!(b64url(&payload));
+        body["credential_id"] = json!(owned.credential_id);
+        body["rp_id"] = json!(owned.rp_id);
+    }
+    reply(body, StatusCode::OK)
 }
 
 async fn prepare(
@@ -828,7 +953,14 @@ async fn prepare(
         destination,
         asset,
         amount,
+        idempotency_key,
     } = req;
+    if idempotency_key
+        .as_deref()
+        .is_some_and(|k| !lifecycle::valid_idempotency_key(k))
+    {
+        return fail("INVALID_IDEMPOTENCY_KEY", StatusCode::BAD_REQUEST);
+    }
     let Some(asset) = PayAsset::parse(&asset).filter(|a| allowed_assets().contains(a)) else {
         return fail("ASSET_NOT_SUPPORTED", StatusCode::BAD_REQUEST);
     };
@@ -843,6 +975,16 @@ async fn prepare(
         Ok(None) => return fail("SMART_ACCOUNT_NOT_FOUND", StatusCode::NOT_FOUND),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
+    let tracked = lifecycle::schema_ready(db).await;
+    let digest = lifecycle::request_digest(account, &contract, &destination, &asset.id(), amount);
+    if let (true, Some(key)) = (tracked, idempotency_key.as_deref()) {
+        match lifecycle::find_replay(db, account, key, &digest).await {
+            Ok(Replay::Fresh) => {}
+            Ok(Replay::Existing(id)) => return replay_response(db, account, id, &owned).await,
+            Ok(Replay::Conflict) => return fail("IDEMPOTENCY_CONFLICT", StatusCode::CONFLICT),
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    }
     let passphrase = match relayer::network_passphrase(state).await {
         Ok(p) => p,
         Err(_) => return fail("NETWORK_UNAVAILABLE", StatusCode::BAD_GATEWAY),
@@ -894,6 +1036,9 @@ async fn prepare(
         .unwrap_or(0);
     let id = Uuid::new_v4();
     let entry_b64 = relayer::b64(&entry.to_xdr(Limits::none()).unwrap());
+    let Ok(mut txn) = db.begin().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let inserted = sqlx::query(
         "INSERT INTO account_smart_account_payments(id,account_address,contract_address,destination,asset,asset_contract,amount_stroops,network_passphrase,auth_entry_xdr,signature_payload,auth_nonce,expiration_ledger,fee_estimate_stroops,status,created_at_unix,updated_at_unix)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'prepared',$14,$14)",
@@ -912,9 +1057,35 @@ async fn prepare(
     .bind(i64::from(expiration))
     .bind(fee)
     .bind(stamp)
-    .execute(db)
+    .execute(&mut *txn)
     .await;
     if inserted.is_err() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if tracked {
+        let created = lifecycle::record_created(
+            &mut txn,
+            id,
+            account,
+            idempotency_key.as_deref(),
+            &digest,
+            stamp,
+        )
+        .await;
+        if created.is_err() {
+            let _ = txn.rollback().await;
+            // A concurrent request with the same key won the race.
+            if let Some(key) = idempotency_key.as_deref() {
+                if let Ok(Replay::Existing(existing)) =
+                    lifecycle::find_replay(db, account, key, &digest).await
+                {
+                    return replay_response(db, account, existing, &owned).await;
+                }
+            }
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    }
+    if txn.commit().await.is_err() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     reply(
@@ -977,17 +1148,22 @@ async fn submit(
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
     let contract: String = row.get("contract_address");
+    // The row is in `submitting` (claimed above); terminal outcomes go
+    // through the lifecycle so each emits its outbox event exactly once.
     let mark = |status: &'static str, code: &'static str| {
         let db = db.clone();
         async move {
-            let _ = sqlx::query(
-                "UPDATE account_smart_account_payments SET status=$2, error_code=$3, updated_at_unix=$4 WHERE id=$1",
+            let _ = lifecycle::transition(
+                &db,
+                Transition {
+                    id,
+                    from: "submitting",
+                    to: status,
+                    error_code: Some(code),
+                    ..Default::default()
+                },
+                now(),
             )
-            .bind(id)
-            .bind(status)
-            .bind(code)
-            .bind(now())
-            .execute(&db)
             .await;
         }
     };
@@ -1031,8 +1207,8 @@ async fn submit(
         }
     };
     let expiration: i64 = row.get("expiration_ledger");
-    match latest_ledger(state).await {
-        Ok(l) if i64::from(l) < expiration => {}
+    let current_ledger = match latest_ledger(state).await {
+        Ok(l) if i64::from(l) < expiration => i64::from(l),
         Ok(_) => {
             mark("expired", "AUTHORIZATION_EXPIRED").await;
             return fail("AUTHORIZATION_EXPIRED", StatusCode::GONE);
@@ -1044,7 +1220,7 @@ async fn submit(
                 .await;
             return fail("NETWORK_UNAVAILABLE", StatusCode::BAD_GATEWAY);
         }
-    }
+    };
     let passphrase: String = row.get("network_passphrase");
     let Some(mut entry) =
         decode_xdr::<SorobanAuthorizationEntry>(&row.get::<String, _>("auth_entry_xdr"), 16 * 1024)
@@ -1108,15 +1284,20 @@ async fn submit(
     let envelope = relayer::sign(ready, &passphrase, &cfg.key);
     // Write-ahead: persist the hash BEFORE broadcasting. If anything fails
     // after this point, reconciliation can still find the transaction.
-    let persisted = sqlx::query(
-        "UPDATE account_smart_account_payments SET status='submitted', tx_hash=$2, updated_at_unix=$3 WHERE id=$1 AND status='submitting'",
+    let persisted = lifecycle::transition(
+        db,
+        Transition {
+            id,
+            from: "submitting",
+            to: "submitted",
+            tx_hash: Some(&hash),
+            submitted_ledger: Some(current_ledger),
+            ..Default::default()
+        },
+        now(),
     )
-    .bind(id)
-    .bind(&hash)
-    .bind(now())
-    .execute(db)
     .await;
-    if !matches!(persisted, Ok(r) if r.rows_affected() == 1) {
+    if !matches!(persisted, Ok(true)) {
         lock.release().await;
         reopen().await;
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -1129,12 +1310,17 @@ async fn submit(
             StatusCode::ACCEPTED,
         ),
         relayer::SendOutcome::Rejected => {
-            let _ = sqlx::query(
-                "UPDATE account_smart_account_payments SET status='failed', error_code='SUBMISSION_REJECTED', updated_at_unix=$2 WHERE id=$1 AND status='submitted'",
+            let _ = lifecycle::transition(
+                db,
+                Transition {
+                    id,
+                    from: "submitted",
+                    to: "failed",
+                    error_code: Some("SUBMISSION_REJECTED"),
+                    ..Default::default()
+                },
+                now(),
             )
-            .bind(id)
-            .bind(now())
-            .execute(db)
             .await;
             fail("SUBMISSION_REJECTED", StatusCode::BAD_GATEWAY)
         }
@@ -1152,14 +1338,8 @@ async fn refresh_and_list(
     db: &sqlx::PgPool,
     account: &str,
 ) -> Result<Vec<Value>, sqlx::Error> {
-    let pending = sqlx::query(&format!(
-        "SELECT {PENDING_COLUMNS} FROM account_smart_account_payments
-         WHERE account_address=$1 AND status IN ('prepared','submitting','submitted') LIMIT 25"
-    ))
-    .bind(account)
-    .fetch_all(db)
-    .await?;
-    reconcile(state, db, pending.iter().map(pending_from_row).collect()).await;
+    let pending = load_pending(db, Some(account), 25).await?;
+    reconcile(state, db, pending, "account-read").await;
     let rows = sqlx::query(
         "SELECT id,contract_address,destination,asset,asset_contract,amount_stroops,status,tx_hash,ledger,fee_estimate_stroops,error_code,created_at_unix
          FROM account_smart_account_payments WHERE account_address=$1 ORDER BY created_at_unix DESC LIMIT 25",
@@ -1244,12 +1424,14 @@ pub async fn post(State(state): State<Arc<AppState>>, headers: HeaderMap, body: 
             destination,
             asset,
             amount_stroops,
+            idempotency_key,
         } => {
             let req = PrepareRequest {
                 contract: contract_address,
                 destination,
                 asset,
                 amount: amount_stroops,
+                idempotency_key,
             };
             prepare(&state, db, &cfg, &account, req, stamp).await
         }
@@ -1348,6 +1530,61 @@ mod tests {
     const ACCOUNT: &str = "CAUJ5FMGDISNYEU7T6EQDYRLFF7CVC5F2PXJVEHQHY7HM275I2X6ITH6";
     const DEST: &str = "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX";
     const RP: &str = "stealthbridge.vercel.app";
+
+    fn submitted(submitted_ledger: Option<i64>) -> PendingPayment {
+        PendingPayment {
+            id: Uuid::nil(),
+            contract: ACCOUNT.into(),
+            destination: DEST.into(),
+            asset_contract: "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC".into(),
+            amount: 10,
+            nonce: 1,
+            status: "submitted".into(),
+            tx_hash: Some("a".repeat(64)),
+            expiration_ledger: 1000,
+            updated_at_unix: 1_000,
+            submitted_ledger,
+        }
+    }
+
+    #[test]
+    fn not_found_is_final_only_while_rpc_history_covers_the_submission() {
+        let late = 1_000 + relayer::TX_VALIDITY_SECS + 61;
+        // RPC still retains the submission ledger: provably not included.
+        let covered = json!({"status": "NOT_FOUND", "oldestLedger": 400});
+        assert_eq!(
+            next_state(&submitted(Some(500)), Some(900), Some(&covered), late),
+            Some(("failed", None, Some("NOT_INCLUDED")))
+        );
+        // RPC history starts after the submission: unknown, never "failed".
+        let pruned = json!({"status": "NOT_FOUND", "oldestLedger": 600});
+        assert_eq!(
+            next_state(&submitted(Some(500)), Some(900), Some(&pruned), late),
+            Some(("submitted", None, Some(NEEDS_BACKFILL)))
+        );
+        // Before the validity window ends nothing is decided.
+        assert_eq!(
+            next_state(&submitted(Some(500)), Some(900), Some(&pruned), 1_010),
+            None
+        );
+    }
+
+    #[test]
+    fn chain_failure_and_expiry_come_only_from_evidence() {
+        let failed = json!({"status": "FAILED", "ledger": 700});
+        assert_eq!(
+            next_state(&submitted(Some(500)), Some(900), Some(&failed), 1_010),
+            Some(("failed", Some(700), Some("FAILED_ON_CHAIN")))
+        );
+        let mut prepared = submitted(None);
+        prepared.status = "prepared".into();
+        prepared.tx_hash = None;
+        assert_eq!(next_state(&prepared, Some(999), None, 1_010), None);
+        assert_eq!(
+            next_state(&prepared, Some(1000), None, 1_010),
+            Some(("expired", None, Some("AUTHORIZATION_EXPIRED")))
+        );
+    }
 
     #[test]
     fn native_sac_id_matches_the_known_testnet_contract() {

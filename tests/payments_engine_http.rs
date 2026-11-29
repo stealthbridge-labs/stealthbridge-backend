@@ -366,6 +366,15 @@ async fn payment_engine_is_safe_under_ambiguity_rejection_mismatch_and_concurren
     // ---- a deployed passkey account owned by OWNER
     let key = SigningKey::from_bytes(&[42u8; 32].into()).unwrap();
     let pk = hex::encode(key.verifying_key().to_encoded_point(false).as_bytes());
+    // Isolated CI database: clear this fixture owner's lifecycle rows first;
+    // ON DELETE RESTRICT protects payments that have lifecycle history.
+    for table in ["payment_events", "payment_lifecycle"] {
+        sqlx::query(&format!("DELETE FROM {table} WHERE account_address=$1"))
+            .bind(OWNER)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
     sqlx::query("DELETE FROM account_smart_account_payments WHERE account_address=$1")
         .bind(OWNER)
         .execute(&db)

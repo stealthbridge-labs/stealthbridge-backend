@@ -232,6 +232,11 @@ impl Default for ReadinessMetrics {
 }
 
 impl AppState {
+    /// Database pool for long-lived workers (None without DATABASE_URL).
+    pub fn database(&self) -> Option<PgPool> {
+        self.db.clone()
+    }
+
     pub async fn from_env() -> Result<Self, Box<dyn Error>> {
         let rpc_url = env::var("STELLAR_RPC_URL")
             .unwrap_or_else(|_| "https://soroban-testnet.stellar.org".to_owned());

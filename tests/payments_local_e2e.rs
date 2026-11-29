@@ -274,13 +274,24 @@ async fn passkey_authorizes_a_real_smart_account_payment_end_to_end() {
         .to_string()
         .as_str()
         .to_owned();
+    let key = format!("e2e-{}", Uuid::new_v4().simple());
+    let prep_keyed = |amount: i64, key: &str| {
+        json!({"action":"prepare","contract_address":account,"destination":dest,"asset":"XLM","amount_stroops":amount,"idempotency_key":key}).to_string()
+    };
     let prep = |amount: i64| {
         json!({"action":"prepare","contract_address":account,"destination":dest,"asset":"XLM","amount_stroops":amount}).to_string()
     };
-    let res = signed(&c, &base, PAY.0, PAY.1, "POST", &prep(125_000_000))
-        .send()
-        .await
-        .unwrap();
+    let res = signed(
+        &c,
+        &base,
+        PAY.0,
+        PAY.1,
+        "POST",
+        &prep_keyed(125_000_000, &key),
+    )
+    .send()
+    .await
+    .unwrap();
     assert_eq!(res.status(), 201);
     let intent: Value = res.json().await.unwrap();
     let id = intent["id"].as_str().unwrap().to_owned();
@@ -288,6 +299,32 @@ async fn passkey_authorizes_a_real_smart_account_payment_end_to_end() {
     // The client can recompute the challenge from the returned preimage.
     let preimage = base64_decode(intent["authorization_preimage_xdr"].as_str().unwrap());
     assert_eq!(pay::b64url(&Sha256::digest(&preimage)), challenge);
+
+    // 3a. Idempotency: a retried request returns the same payment and the same
+    // challenge; reusing the key for a different amount is refused.
+    let replay = signed(
+        &c,
+        &base,
+        PAY.0,
+        PAY.1,
+        "POST",
+        &prep_keyed(125_000_000, &key),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(replay.status(), 200);
+    let replay: Value = replay.json().await.unwrap();
+    assert_eq!(replay["id"], id.as_str());
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["challenge"], challenge.as_str());
+    let conflict = signed(&c, &base, PAY.0, PAY.1, "POST", &prep_keyed(1, &key))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), 409);
+    let conflict: Value = conflict.json().await.unwrap();
+    assert_eq!(conflict["details"]["code"], "IDEMPOTENCY_CONFLICT");
 
     let submit = |a: Value| {
         let mut v = a;
@@ -374,10 +411,52 @@ async fn passkey_authorizes_a_real_smart_account_payment_end_to_end() {
         409
     );
 
-    // 6. Confirmation comes only from chain evidence.
-    let mut confirmed = Value::Null;
+    // 6. The payment worker, not the customer's read, observes the ledger and
+    // advances the payment from chain evidence (with exactly-once events).
+    let worker = AppState::from_env().await.unwrap();
+    let mut observed = false;
     for _ in 0..30 {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        pay::observe_once(&worker, &db, "worker").await;
+        let status: String = sqlx::query_scalar(
+            "SELECT status FROM account_smart_account_payments WHERE id=$1::uuid",
+        )
+        .bind(&id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        if status == "confirmed" {
+            observed = true;
+            break;
+        }
+    }
+    assert!(observed, "worker did not observe confirmation");
+    let (observer, reconciliation, submitted_ledger): (Option<String>, String, Option<i64>) = sqlx::query_as(
+        "SELECT observed_by, reconciliation, submitted_ledger FROM payment_lifecycle WHERE payment_id=$1::uuid",
+    )
+    .bind(&id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(observer.as_deref(), Some("worker"));
+    assert_eq!(reconciliation, "matched");
+    assert!(submitted_ledger.unwrap() > 0);
+    let events: Vec<String> = sqlx::query_scalar(
+        "SELECT event_type FROM payment_events WHERE payment_id=$1::uuid ORDER BY id",
+    )
+    .bind(&id)
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        events,
+        ["payment.created", "payment.submitted", "payment.confirmed"]
+    );
+    println!("E2E worker-observed events {events:?}");
+
+    // 6b. The customer's receipt shows the independently observed outcome.
+    let mut confirmed = Value::Null;
+    for _ in 0..3 {
         let l: Value = signed(&c, &base, PAY.0, PAY.1, "GET", "")
             .send()
             .await
