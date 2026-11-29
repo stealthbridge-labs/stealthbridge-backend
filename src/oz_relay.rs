@@ -141,6 +141,21 @@ pub fn contract_bytes(c: &str) -> Option<[u8; 32]> {
     }
 }
 
+/// Release gate for the Personal privacy rail. Changing this needs a GO in
+/// the canonical privacy lock and ADR-0008's sender rule in the client.
+pub const PERSONAL_PRIVACY_RAIL_ENABLED: bool = false;
+
+pub fn pinned_pools() -> Vec<PoolRule> {
+    TESTNET_POOLS
+        .iter()
+        .map(|(pool, token, wasm)| PoolRule {
+            pool: contract_bytes(pool).expect("pinned pool"),
+            token: contract_bytes(token).expect("pinned pool token"),
+            wasm: hex32(wasm).expect("pinned pool wasm"),
+        })
+        .collect()
+}
+
 impl Policy {
     pub fn testnet() -> Self {
         let wasm = vec![hex32(ACCOUNT_WASM_V080).expect("pinned hash")];
@@ -149,14 +164,14 @@ impl Policy {
             deploy_wasm: wasm,
             deployers: vec![shared_deployer()],
             verifiers: vec![contract_bytes(TESTNET_WEBAUTHN_VERIFIER).expect("pinned verifier")],
-            pools: TESTNET_POOLS
-                .iter()
-                .map(|(pool, token, wasm)| PoolRule {
-                    pool: contract_bytes(pool).expect("pinned pool"),
-                    token: contract_bytes(token).expect("pinned pool token"),
-                    wasm: hex32(wasm).expect("pinned pool wasm"),
-                })
-                .collect(),
+            // The Personal privacy rail is NO_GO (ADR-0007, privacy lock v2):
+            // production sponsors no shielded-pool call. `pinned_pools()` keeps
+            // the reviewed rules for tests and for enablement after a GO.
+            pools: if PERSONAL_PRIVACY_RAIL_ENABLED {
+                pinned_pools()
+            } else {
+                vec![]
+            },
         }
     }
 }
@@ -399,6 +414,9 @@ fn classify_pool_transact(
     auth: &[SorobanAuthorizationEntry],
     p: &Policy,
 ) -> Result<Plan, Reject> {
+    if p.pools.is_empty() {
+        return Err(Reject::Forbidden("PRIVACY_RAIL_NO_GO"));
+    }
     let pool = contract_of(&call.contract_address).ok_or(Reject::Forbidden("POOL_NOT_ALLOWED"))?;
     let rule = p
         .pools
@@ -419,6 +437,13 @@ fn classify_pool_transact(
         return Err(Reject::Forbidden("POOL_AUTH_MISMATCH"));
     }
     let amount = ext_amount_of(ext_data).ok_or(Reject::Forbidden("POOL_EXT_AMOUNT"))?;
+    // ADR-0008: `transact` requires `sender.require_auth()` for every call, and
+    // the sender is public. A customer's stable wallet may fund a deposit (a
+    // public edge anyway) but must never send an in-pool transfer or a
+    // withdrawal, or every private operation becomes linkable to it.
+    if amount <= 0 {
+        return Err(Reject::Forbidden("POOL_SENDER_LINKABLE"));
+    }
     if amount > 0 {
         let [sub] = root.sub_invocations.as_slice() else {
             return Err(Reject::Forbidden("POOL_DEPOSIT_TRANSFER"));
@@ -1172,26 +1197,30 @@ mod tests {
     }
 
     #[test]
-    fn pool_transfer_or_withdrawal_carries_no_nested_calls() {
+    fn pool_transfer_or_withdrawal_from_a_customer_wallet_is_refused() {
+        // A stable wallet as sender would link every private operation (ADR-0008).
         for amount in [0i128, -13] {
             let call = transact_call(0x50, c(0x44), amount);
-            let ok = pool_entry(&call, c(0x44), vec![]);
-            assert!(classify(
-                &HostFunction::InvokeContract(call.clone()),
-                &[ok],
-                &pool_policy()
-            )
-            .is_ok());
-            let extra = pool_entry(&call, c(0x44), vec![sac_transfer(0x33, c(0x44), 0x50, 13)]);
+            let e = pool_entry(&call, c(0x44), vec![]);
             assert_eq!(
-                classify(
-                    &HostFunction::InvokeContract(call),
-                    &[extra],
-                    &pool_policy()
-                ),
-                Err(Reject::Forbidden("POOL_UNEXPECTED_SUBCALL"))
+                classify(&HostFunction::InvokeContract(call), &[e], &pool_policy()),
+                Err(Reject::Forbidden("POOL_SENDER_LINKABLE"))
             );
         }
+    }
+
+    #[test]
+    fn production_policy_sponsors_no_pool_call_while_the_rail_is_no_go() {
+        const { assert!(!PERSONAL_PRIVACY_RAIL_ENABLED) };
+        let p = Policy::testnet();
+        assert!(p.pools.is_empty());
+        assert_eq!(pinned_pools().len(), 4);
+        let call = transact_call(0x50, c(0x44), 13);
+        let e = pool_entry(&call, c(0x44), vec![sac_transfer(0x33, c(0x44), 0x50, 13)]);
+        assert_eq!(
+            classify(&HostFunction::InvokeContract(call), &[e], &p),
+            Err(Reject::Forbidden("PRIVACY_RAIL_NO_GO"))
+        );
     }
 
     #[test]
@@ -1249,10 +1278,10 @@ mod tests {
 
     #[test]
     fn pinned_pools_match_the_canonical_lock() {
-        let p = Policy::testnet();
-        assert_eq!(p.pools.len(), 4);
+        let pools = pinned_pools();
+        assert_eq!(pools.len(), 4);
         assert_eq!(
-            hex::encode(p.pools[0].wasm),
+            hex::encode(pools[0].wasm),
             "830977a55b6e28ba8388fde5e4ffaa67dba6bbaca5e9d4cd94c2f644bb4c41fb"
         );
     }
