@@ -42,10 +42,20 @@ struct BeneficiaryRecord {
     id: Uuid,
     recipient_address: String,
     recipient_kind: String,
+    /// Whether a passkey payment can be sent to this address today. Payments
+    /// accept classic (G) and smart-account (C) destinations only; routing-ID
+    /// (M/W) addresses can be saved but are not offered for payment.
+    payable: bool,
     label: String,
     flow: String,
     created_at_unix: i64,
     updated_at_unix: i64,
+}
+
+/// Mirrors `smart_account_payments::address_scval`: the destinations the
+/// payment path can actually encode.
+pub fn payable_kind(kind: &str) -> bool {
+    matches!(kind, "classic" | "contract")
 }
 
 #[derive(Serialize)]
@@ -112,10 +122,12 @@ fn directory_response(account: String, items: Vec<BeneficiaryRecord>) -> Respons
 }
 
 fn row_to_record(row: sqlx::postgres::PgRow) -> Result<BeneficiaryRecord, sqlx::Error> {
+    let recipient_kind: String = row.try_get("recipient_kind")?;
     Ok(BeneficiaryRecord {
         id: row.try_get("id")?,
         recipient_address: row.try_get("recipient_address")?,
-        recipient_kind: row.try_get("recipient_kind")?,
+        payable: payable_kind(&recipient_kind),
+        recipient_kind,
         label: row.try_get("label")?,
         flow: row.try_get("flow")?,
         created_at_unix: row.try_get("created_at_unix")?,
@@ -379,6 +391,19 @@ mod tests {
         assert!(!valid_flow("admin"));
     }
 
+    #[test]
+    fn payable_matches_what_the_payment_path_can_encode() {
+        use crate::smart_account_payments::address_scval;
+        let g = "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX";
+        let c = "CAUJ5FMGDISNYEU7T6EQDYRLFF7CVC5F2PXJVEHQHY7HM275I2X6ITH6";
+        for (addr, kind) in [(g, "classic"), (c, "contract")] {
+            assert!(payable_kind(kind));
+            assert!(address_scval(addr).is_some());
+        }
+        assert!(!payable_kind("muxed-classic"));
+        assert!(!payable_kind("muxed-contract"));
+    }
+
     #[tokio::test]
     async fn database_beneficiaries_support_protocol30_and_replay_protection() {
         std::env::set_var("STEALTHBRIDGE_ACCOUNT_BENEFICIARIES_ENABLED", "true");
@@ -488,6 +513,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp2.status(), StatusCode::OK);
+        // The directory says which saved recipients a payment can reach:
+        // the W (routing-ID) address is saved but not payable; C is payable.
+        let listed: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp2.into_body(), 1 << 16)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let items = listed["items"].as_array().unwrap();
+        let by = |a: &str| {
+            items
+                .iter()
+                .find(|i| i["recipient_address"] == a)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(by(c_recipient)["payable"], true);
+        assert_eq!(by(w_recipient)["payable"], false);
 
         // Delete one entry cleanly
         let del_body = serde_json::json!({ "id": cid }).to_string();
