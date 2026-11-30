@@ -784,6 +784,12 @@ struct Config {
     key: ed25519_dalek::SigningKey,
 }
 
+/// Whether a relayer key is configured, so prepare/submit can run at all.
+/// Never exposes the key; used by the feature-readiness diagnostic.
+pub(crate) fn configured() -> bool {
+    config().is_some()
+}
+
 fn config() -> Option<Config> {
     Some(Config {
         key: relayer::relayer_key(&std::env::var("STEALTHBRIDGE_RELAYER_SECRET").ok()?)?,

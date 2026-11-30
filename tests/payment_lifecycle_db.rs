@@ -307,3 +307,19 @@ async fn refunds_are_new_linked_payments_and_checkpoints_upsert() {
     assert_eq!(progress["passes"], 2);
     assert_eq!(beat, 305);
 }
+
+/// The feature diagnostic must see the migrated schema as active: its
+/// table probes are checked here against the real migrations, not mocks.
+#[tokio::test]
+async fn feature_readiness_sees_migrated_lifecycle_schema() {
+    use stealthbridge_backend::feature_readiness::{observe, SchemaFeature};
+    let pool = pool().await;
+    let features = observe(Some(&pool)).await;
+    assert_eq!(features.payment_lifecycle, SchemaFeature::Active);
+    assert_eq!(features.private_payments, "unavailable");
+    // No pool: never active.
+    assert_eq!(
+        observe(None).await.payment_lifecycle,
+        SchemaFeature::DatabaseUnavailable
+    );
+}

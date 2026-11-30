@@ -76,7 +76,7 @@ fn now_unix() -> i64 {
         .unwrap_or(1)
 }
 
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     std::env::var("STEALTHBRIDGE_ACCOUNT_BENEFICIARIES_ENABLED")
         .ok()
         .as_deref()

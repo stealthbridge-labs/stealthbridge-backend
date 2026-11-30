@@ -123,6 +123,7 @@ async fn limit_public_rpc_reads(
         || path == "/v1/corridors/batch/preflight")
         || (path.starts_with("/v1/corridors/") && path.ends_with("/preflight"))
         || path == "/v1/diagnostics"
+        || path == "/v1/diagnostics/features"
         || path == "/v1/governance/snapshot"
         || path == "/v1/governance/admin"
         || path == "/v1/governance/code"
@@ -2119,6 +2120,10 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/ready", get(readiness))
         .route("/v1/diagnostics", get(dependency_diagnostics))
+        .route(
+            "/v1/diagnostics/features",
+            get(crate::feature_readiness::feature_readiness),
+        )
         .route("/internal/metrics", get(internal_metrics))
         .route("/v1/network", get(network))
         .route(
@@ -2495,6 +2500,36 @@ mod tests {
         assert!(
             checked_horizon_account(&json!({"id":key,"account_id":key}), "not-an-account").is_err()
         );
+    }
+    #[tokio::test]
+    async fn feature_readiness_reports_evidence_not_flags() {
+        use tower::ServiceExt;
+        let app = router(AppState::without_db());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/diagnostics/features")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["schema_version"], 1);
+        assert_eq!(body["network"], "testnet");
+        // No database: nothing schema-backed may be reported active.
+        assert_eq!(
+            body["features"]["payment_lifecycle"],
+            "database-unavailable"
+        );
+        assert_ne!(body["features"]["account_beneficiaries"], "active");
+        assert_eq!(body["features"]["private_payments"], "unavailable");
+        // Public body names features only: no table or env var names leak.
+        let text = body.to_string();
+        assert!(!text.contains("STEALTHBRIDGE_") && !text.contains("payment_events"));
     }
     #[tokio::test]
     async fn classic_recipient_endpoint_is_get_only_and_cache_disabled() {
