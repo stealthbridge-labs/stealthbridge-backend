@@ -2,21 +2,15 @@
 //! deployment, derived from the live schema and server configuration.
 //!
 //! `/ready` and `/v1/diagnostics` answer "is the process healthy". They do not
-//! say whether an optional migration was applied or a flag-gated feature is
-//! on, so a green `/ready` was being read as "the payment lifecycle is live".
-//! This endpoint answers that question per feature, from evidence:
+//! say whether an optional migration was applied or a flag-gated feature is on.
+//! This endpoint answers that per feature, from evidence:
 //!
-//! * `payment_lifecycle`: the lifecycle tables exist (migration
-//!   202611290001), so prepare is idempotent and every status change emits an
-//!   outbox event. Without them payments still work, without idempotency.
 //! * `account_beneficiaries`: the server flag is on **and** the table exists
 //!   (migration 202611200001). Either one alone is not usable.
-//! * `business_payments`: the server flag **and** migration 202612010001.
-//! * `smart_account_payments`: a relayer key is configured. The key itself is
+//! * `relay`: a fee-sponsoring relayer key is configured. The key itself is
 //!   never read into the response.
-//!
-//! Private payment rails are compiled out (`PERSONAL_PRIVACY_RAIL_ENABLED`),
-//! so they are reported as a constant, never from a flag.
+//! * `private_payments`: follows the relay's rail gate; "unavailable" until
+//!   the rail is scoped to Testnet.
 //!
 //! The response is public: it names features and states, never tables,
 //! environment variable names, keys or counts. Its shape is closed so the
@@ -62,12 +56,9 @@ pub enum Configured {
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct Features {
-    pub payment_lifecycle: SchemaFeature,
     pub account_beneficiaries: FlaggedFeature,
-    /// Maker-checker business payments: flag AND migration 202612010001.
-    pub business_payments: FlaggedFeature,
-    pub smart_account_payments: Configured,
-    /// Always "unavailable": both private rails are NO_GO (ADR-0002, ADR-0008).
+    pub relay: Configured,
+    /// "testnet" or "unavailable"; never a mainnet claim.
     pub private_payments: &'static str,
 }
 
@@ -82,44 +73,32 @@ pub struct FeatureReadiness {
 /// What the probes saw. `None` for a table means the database did not answer.
 #[derive(Debug, Clone, Copy)]
 pub struct Observed {
-    pub lifecycle_tables: Option<bool>,
     pub beneficiaries_table: Option<bool>,
     pub beneficiaries_flag: bool,
-    pub business_tables: Option<bool>,
-    pub business_flag: bool,
     pub relayer_configured: bool,
+    pub testnet: bool,
 }
 
 /// Pure projection, so every combination is unit-tested without a database.
 pub fn project(o: Observed) -> Features {
-    let schema = |t: Option<bool>| match t {
-        Some(true) => SchemaFeature::Active,
-        Some(false) => SchemaFeature::SchemaMissing,
-        None => SchemaFeature::DatabaseUnavailable,
-    };
-    let flagged = |flag: bool, t: Option<bool>| {
-        if !flag {
-            return FlaggedFeature::Disabled;
-        }
-        match schema(t) {
-            SchemaFeature::Active => FlaggedFeature::Active,
-            SchemaFeature::SchemaMissing => FlaggedFeature::SchemaMissing,
-            SchemaFeature::DatabaseUnavailable => FlaggedFeature::DatabaseUnavailable,
+    let beneficiaries = if !o.beneficiaries_flag {
+        FlaggedFeature::Disabled
+    } else {
+        match o.beneficiaries_table {
+            Some(true) => FlaggedFeature::Active,
+            Some(false) => FlaggedFeature::SchemaMissing,
+            None => FlaggedFeature::DatabaseUnavailable,
         }
     };
     Features {
-        payment_lifecycle: schema(o.lifecycle_tables),
-        account_beneficiaries: flagged(o.beneficiaries_flag, o.beneficiaries_table),
-        business_payments: flagged(o.business_flag, o.business_tables),
-        smart_account_payments: if o.relayer_configured {
+        account_beneficiaries: beneficiaries,
+        relay: if o.relayer_configured {
             Configured::Configured
         } else {
             Configured::NotConfigured
         },
-        private_payments: if crate::oz_relay::PERSONAL_PRIVACY_RAIL_ENABLED {
-            // Unreachable while the rail is compiled out; kept so enabling it
-            // is a visible, reviewed change to this contract too.
-            "review-required"
+        private_payments: if o.testnet && crate::oz_relay::personal_rail_enabled_on_testnet() {
+            "testnet"
         } else {
             "unavailable"
         },
@@ -140,41 +119,28 @@ async fn tables_exist(db: &PgPool, sql: &'static str) -> Option<bool> {
 
 /// Probe the schema-backed features. Public so the isolated-database test
 /// can check the SQL against real migrations.
-pub async fn observe(db: Option<&PgPool>) -> Features {
-    let (lifecycle, beneficiaries, business) = match db {
-        Some(db) => tokio::join!(
+pub async fn observe(db: Option<&PgPool>, testnet: bool) -> Features {
+    let beneficiaries = match db {
+        Some(db) => {
             tables_exist(
                 db,
-                "SELECT to_regclass('payment_lifecycle') IS NOT NULL
-                    AND to_regclass('payment_events') IS NOT NULL
-                    AND to_regclass('worker_checkpoints') IS NOT NULL",
-            ),
-            tables_exist(
-                db,
-                "SELECT to_regclass('account_beneficiaries') IS NOT NULL"
-            ),
-            tables_exist(
-                db,
-                "SELECT to_regclass('business_payment_requests') IS NOT NULL
-                    AND to_regclass('business_payment_decisions') IS NOT NULL
-                    AND to_regclass('business_payment_events') IS NOT NULL
-                    AND to_regclass('business_payment_receipts') IS NOT NULL",
-            ),
-        ),
-        None => (None, None, None),
+                "SELECT to_regclass('account_beneficiaries') IS NOT NULL",
+            )
+            .await
+        }
+        None => None,
     };
     project(Observed {
-        lifecycle_tables: lifecycle,
         beneficiaries_table: beneficiaries,
         beneficiaries_flag: crate::account_beneficiaries::enabled(),
-        business_tables: business,
-        business_flag: crate::business_payments::enabled(),
-        relayer_configured: crate::smart_account_payments::configured(),
+        relayer_configured: crate::oz_relay::relayer_configured(),
+        testnet,
     })
 }
 
 pub async fn feature_readiness(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let features = observe(state.db.as_ref()).await;
+    // The service is Testnet-only: AppState refuses any other passphrase at startup.
+    let features = observe(state.db.as_ref(), true).await;
     let observed_at_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -182,7 +148,7 @@ pub async fn feature_readiness(State(state): State<Arc<AppState>>) -> impl IntoR
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(FeatureReadiness {
-            schema_version: 1,
+            schema_version: 2,
             network: "testnet",
             observed_at_unix,
             features,
@@ -194,82 +160,57 @@ pub async fn feature_readiness(State(state): State<Arc<AppState>>) -> impl IntoR
 mod tests {
     use super::*;
 
-    fn obs(l: Option<bool>, b: Option<bool>, flag: bool, relayer: bool) -> Observed {
+    fn obs(table: Option<bool>, flag: bool, relayer: bool, testnet: bool) -> Observed {
         Observed {
-            lifecycle_tables: l,
-            beneficiaries_table: b,
+            beneficiaries_table: table,
             beneficiaries_flag: flag,
-            business_tables: b,
-            business_flag: flag,
             relayer_configured: relayer,
+            testnet,
         }
     }
 
     #[test]
-    fn lifecycle_follows_schema_evidence() {
-        assert_eq!(
-            project(obs(Some(true), None, false, false)).payment_lifecycle,
-            SchemaFeature::Active
-        );
-        assert_eq!(
-            project(obs(Some(false), None, false, false)).payment_lifecycle,
-            SchemaFeature::SchemaMissing
-        );
-        assert_eq!(
-            project(obs(None, None, false, false)).payment_lifecycle,
-            SchemaFeature::DatabaseUnavailable
-        );
-    }
-
-    #[test]
     fn beneficiaries_need_flag_and_schema() {
-        // The flag alone is not enough: the regression this endpoint exists for.
         assert_eq!(
-            project(obs(None, Some(false), true, false)).account_beneficiaries,
+            project(obs(Some(false), true, false, true)).account_beneficiaries,
             FlaggedFeature::SchemaMissing
         );
         assert_eq!(
-            project(obs(None, None, true, false)).account_beneficiaries,
+            project(obs(None, true, false, true)).account_beneficiaries,
             FlaggedFeature::DatabaseUnavailable
         );
         assert_eq!(
-            project(obs(None, Some(true), true, false)).account_beneficiaries,
+            project(obs(Some(true), true, false, true)).account_beneficiaries,
             FlaggedFeature::Active
         );
-        // Schema alone is not enough either.
         assert_eq!(
-            project(obs(None, Some(true), false, false)).account_beneficiaries,
+            project(obs(Some(true), false, false, true)).account_beneficiaries,
             FlaggedFeature::Disabled
         );
     }
 
     #[test]
-    fn private_payments_are_never_reported_available() {
-        for l in [None, Some(false), Some(true)] {
-            for flag in [false, true] {
-                assert_eq!(
-                    project(obs(l, Some(true), flag, true)).private_payments,
-                    "unavailable"
-                );
-            }
-        }
+    fn private_payments_follow_the_rail_gate() {
+        assert_eq!(
+            project(obs(None, false, false, true)).private_payments,
+            "unavailable"
+        );
     }
 
     #[test]
     fn response_shape_is_closed_and_kebab_cased() {
         let body = serde_json::to_value(FeatureReadiness {
-            schema_version: 1,
+            schema_version: 2,
             network: "testnet",
             observed_at_unix: 1,
-            features: project(obs(Some(false), Some(true), true, true)),
+            features: project(obs(Some(true), true, true, true)),
         })
         .unwrap();
         let f = body["features"].as_object().unwrap();
-        assert_eq!(f.len(), 5);
-        assert_eq!(f["business_payments"], "active");
-        assert_eq!(f["payment_lifecycle"], "schema-missing");
+        assert_eq!(f.len(), 3);
         assert_eq!(f["account_beneficiaries"], "active");
-        assert_eq!(f["smart_account_payments"], "configured");
+        assert_eq!(f["relay"], "configured");
+        assert_eq!(f["private_payments"], "unavailable");
         assert_eq!(body.as_object().unwrap().len(), 4);
     }
 }

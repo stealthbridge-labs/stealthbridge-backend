@@ -7,7 +7,7 @@
 //! supplies only the passkey's public key.
 //!
 //! Pure transaction assembly and signing live here and are unit tested; the
-//! network flow (`deploy_account`) talks to Stellar RPC through the bounded
+//! network flow talks to Stellar RPC through the bounded
 //! client in `AppState` and refuses to run against anything but Testnet.
 
 use crate::server::AppState;
@@ -15,14 +15,16 @@ use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use stellar_xdr::{
-    AccountId, BytesM, ContractId, DecoratedSignature, Hash, HostFunction, InvokeContractArgs,
-    InvokeHostFunctionOp, LedgerEntryData, LedgerKey, LedgerKeyAccount, Limits, Memo, MuxedAccount,
-    Operation, OperationBody, Preconditions, PublicKey, ReadXdr, ScAddress, ScSymbol, ScVal, ScVec,
-    SequenceNumber, Signature, SignatureHint, SorobanTransactionData, Transaction,
+    AccountId, BytesM, DecoratedSignature, Hash, LedgerEntryData, LedgerKey, LedgerKeyAccount,
+    Limits, PublicKey, ReadXdr, Signature, SignatureHint, SorobanTransactionData, Transaction,
     TransactionEnvelope, TransactionExt, TransactionSignaturePayload,
     TransactionSignaturePayloadTaggedTransaction, TransactionV1Envelope, Uint256, WriteXdr,
 };
-
+#[cfg(test)]
+use stellar_xdr::{
+    ContractId, HostFunction, InvokeContractArgs, InvokeHostFunctionOp, Memo, MuxedAccount,
+    Operation, OperationBody, Preconditions, ScAddress, ScSymbol, ScVal, ScVec, SequenceNumber,
+};
 pub const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
 /// Local quickstart network; accepted only with STEALTHBRIDGE_ALLOW_LOCAL_NETWORK=true.
 pub const STANDALONE_PASSPHRASE: &str = "Standalone Network ; February 2017";
@@ -64,11 +66,13 @@ pub enum RelayError {
 
 /// A smart-account signer key, mirroring the contract's `SignerKey` enum.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub enum SignerKey {
     Ed25519([u8; 32]),
     Secp256r1([u8; 65]),
 }
 
+#[cfg(test)]
 impl SignerKey {
     pub fn to_scval(&self) -> ScVal {
         let (tag, bytes): (&str, &[u8]) = match self {
@@ -97,10 +101,6 @@ pub fn network_id(passphrase: &str) -> [u8; 32] {
     Sha256::digest(passphrase.as_bytes()).into()
 }
 
-pub fn rp_id_hash(rp_id: &str) -> [u8; 32] {
-    Sha256::digest(rp_id.as_bytes()).into()
-}
-
 pub fn contract_hash(contract: &str) -> Option<[u8; 32]> {
     stellar_strkey::Contract::from_string(contract)
         .ok()
@@ -114,6 +114,7 @@ pub fn relayer_key(secret: &str) -> Option<SigningKey> {
 }
 
 /// Unsigned `create_account` invocation, before simulation.
+#[cfg(test)]
 pub fn create_account_tx(
     relayer: [u8; 32],
     sequence: i64,
@@ -159,7 +160,7 @@ fn simulated_resources(sim: &Value) -> Result<(SorobanTransactionData, u32), Rel
     let data_b64 = sim["transactionData"]
         .as_str()
         .ok_or(RelayError::Simulation)?;
-    let data_bytes = crate::governance_code::decode_base64_bounded(data_b64, 64 * 1024)
+    let data_bytes = crate::b64::decode_base64_bounded(data_b64, 64 * 1024)
         .map_err(|_| RelayError::Simulation)?;
     let data = SorobanTransactionData::from_xdr(&data_bytes, Limits::len(data_bytes.len()))
         .map_err(|_| RelayError::Simulation)?;
@@ -168,17 +169,6 @@ fn simulated_resources(sim: &Value) -> Result<(SorobanTransactionData, u32), Rel
         .and_then(|s| s.parse().ok())
         .ok_or(RelayError::Simulation)?;
     Ok((data, resource_fee))
-}
-
-/// What the relayer will pay for a transaction whose recording simulation
-/// reported `resource_fee`: base fee + 15% headroom + an allowance for the
-/// passkey signature verification that only runs in the enforcing simulation
-/// (calibrated on a local network, see PROGRESS.md).
-pub const WEBAUTHN_VERIFY_ALLOWANCE: u32 = 60_000;
-pub fn estimated_total_fee(resource_fee: u32) -> u32 {
-    BASE_FEE
-        .saturating_add(resource_fee.saturating_add(resource_fee / 100 * 15))
-        .saturating_add(WEBAUTHN_VERIFY_ALLOWANCE)
 }
 
 fn apply_resources(
@@ -265,17 +255,6 @@ pub fn b64(bytes: &[u8]) -> String {
     out
 }
 
-/// Contract address returned by a simulated or executed `create_account`.
-pub fn returned_contract(retval_b64: &str) -> Option<String> {
-    let bytes = crate::governance_code::decode_base64_bounded(retval_b64, 4096).ok()?;
-    match ScVal::from_xdr(&bytes, Limits::len(bytes.len())).ok()? {
-        ScVal::Address(ScAddress::Contract(ContractId(Hash(h)))) => {
-            Some(stellar_strkey::Contract(h).to_string().as_str().to_owned())
-        }
-        _ => None,
-    }
-}
-
 pub(crate) async fn relayer_sequence(
     state: &AppState,
     relayer: [u8; 32],
@@ -289,129 +268,13 @@ pub(crate) async fn relayer_sequence(
         .await
         .map_err(|_| RelayError::Rpc)?;
     let xdr = res["entries"][0]["xdr"].as_str().ok_or(RelayError::Rpc)?;
-    let bytes = crate::governance_code::decode_base64_bounded(xdr, 64 * 1024)
-        .map_err(|_| RelayError::Rpc)?;
+    let bytes = crate::b64::decode_base64_bounded(xdr, 64 * 1024).map_err(|_| RelayError::Rpc)?;
     match LedgerEntryData::from_xdr(&bytes, Limits::len(bytes.len()))
         .map_err(|_| RelayError::Rpc)?
     {
         LedgerEntryData::Account(a) => Ok(a.seq_num.0),
         _ => Err(RelayError::Rpc),
     }
-}
-
-pub struct Deployment {
-    pub contract: String,
-    pub tx_hash: String,
-    pub ledger: u64,
-}
-
-pub struct Submitted {
-    /// Address returned by simulation; equals the factory's deterministic
-    /// `account_address` for this configuration.
-    pub contract: String,
-    pub tx_hash: String,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum TxStatus {
-    Pending,
-    Success { ledger: u64 },
-    Failed,
-}
-
-/// Status of a relayed transaction, straight from Stellar RPC.
-pub async fn transaction_status(state: &AppState, tx_hash: &str) -> Result<TxStatus, RelayError> {
-    if !crate::transaction::valid_hash(tx_hash) {
-        return Err(RelayError::InvalidInput);
-    }
-    let res = state
-        .rpc_with_params("getTransaction", Some(json!({"hash": tx_hash})))
-        .await
-        .map_err(|_| RelayError::Rpc)?;
-    Ok(match res["status"].as_str() {
-        Some("SUCCESS") => TxStatus::Success {
-            ledger: res["ledger"].as_u64().unwrap_or(0),
-        },
-        Some("FAILED") => TxStatus::Failed,
-        _ => TxStatus::Pending,
-    })
-}
-
-/// Simulate, assemble, sign (as fee payer only) and submit a factory
-/// `create_account` on Stellar Testnet without waiting for inclusion.
-pub async fn submit_account(
-    state: &AppState,
-    key: &SigningKey,
-    factory: &str,
-    owner: &SignerKey,
-    rp_hash: [u8; 32],
-    guardian: Option<&SignerKey>,
-) -> Result<Submitted, RelayError> {
-    let passphrase = network_passphrase(state).await?;
-    let relayer = key.verifying_key().to_bytes();
-    let seq = relayer_sequence(state, relayer).await?;
-    let tx = create_account_tx(relayer, seq + 1, factory, owner, rp_hash, guardian)
-        .ok_or(RelayError::InvalidInput)?;
-    let unsigned = TransactionEnvelope::Tx(TransactionV1Envelope {
-        tx: tx.clone(),
-        signatures: vec![].try_into().unwrap(),
-    });
-    let sim = state
-        .rpc_with_params(
-            "simulateTransaction",
-            Some(json!({"transaction": b64(&unsigned.to_xdr(Limits::none()).unwrap())})),
-        )
-        .await
-        .map_err(|_| RelayError::Rpc)?;
-    let predicted = sim["results"][0]["xdr"]
-        .as_str()
-        .and_then(returned_contract)
-        .ok_or(RelayError::Simulation)?;
-    let ready = assemble(tx, &sim)?;
-    let hash = transaction_hash(&ready, &passphrase);
-    let envelope = sign(ready, &passphrase, key);
-    let sent = state
-        .rpc_with_params(
-            "sendTransaction",
-            Some(json!({"transaction": b64(&envelope.to_xdr(Limits::none()).unwrap())})),
-        )
-        .await
-        .map_err(|_| RelayError::Rpc)?;
-    match sent["status"].as_str() {
-        Some("PENDING") | Some("DUPLICATE") => Ok(Submitted {
-            contract: predicted,
-            tx_hash: hash,
-        }),
-        Some("TRY_AGAIN_LATER") => Err(RelayError::Rpc),
-        _ => Err(RelayError::Rejected),
-    }
-}
-
-/// Submit and wait for confirmation (used by the opt-in live test and CLIs).
-pub async fn deploy_account(
-    state: &AppState,
-    key: &SigningKey,
-    factory: &str,
-    owner: &SignerKey,
-    rp_hash: [u8; 32],
-    guardian: Option<&SignerKey>,
-) -> Result<Deployment, RelayError> {
-    let submitted = submit_account(state, key, factory, owner, rp_hash, guardian).await?;
-    for _ in 0..20 {
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        match transaction_status(state, &submitted.tx_hash).await? {
-            TxStatus::Success { ledger } => {
-                return Ok(Deployment {
-                    contract: submitted.contract,
-                    tx_hash: submitted.tx_hash,
-                    ledger,
-                })
-            }
-            TxStatus::Failed => return Err(RelayError::Rejected),
-            TxStatus::Pending => {}
-        }
-    }
-    Err(RelayError::Timeout)
 }
 
 #[cfg(test)]
@@ -523,14 +386,6 @@ mod tests {
             hash,
             transaction_hash(&tx, "Public Global Stellar Network ; September 2015")
         );
-    }
-
-    #[test]
-    fn decodes_returned_contract_address() {
-        let v = ScVal::Address(ScAddress::Contract(ContractId(Hash([3; 32]))));
-        let s = returned_contract(&b64(&v.to_xdr(Limits::none()).unwrap())).unwrap();
-        assert!(s.starts_with('C') && s.len() == 56);
-        assert!(returned_contract(&b64(&ScVal::Void.to_xdr(Limits::none()).unwrap())).is_none());
     }
 
     #[test]

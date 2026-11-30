@@ -525,26 +525,13 @@ async fn withdraw_pending(
     if current != confirmation {
         return Err(ChangeError::Conflict);
     }
-    // Only an untouched single-owner application may be withdrawn. Reject
-    // all financial journal rows, including historical rows without org FK.
+    // Only an untouched single-owner application may be withdrawn.
     let members: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM organization_members WHERE organization_id=$1")
             .bind(organization)
             .fetch_one(&mut *tx)
             .await?;
-    let had_settlements: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM settlement_intents WHERE organization_id=$1)",
-    )
-    .bind(organization)
-    .fetch_one(&mut *tx)
-    .await?;
-    let had_provider_events: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM provider_event_inbox WHERE organization_id=$1)",
-    )
-    .bind(organization)
-    .fetch_one(&mut *tx)
-    .await?;
-    if members != 1 || had_settlements || had_provider_events {
+    if members != 1 {
         return Err(ChangeError::Conflict);
     }
     // Other foreign keys (review, login challenge, future tables) are RESTRICT,

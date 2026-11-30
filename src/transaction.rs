@@ -140,7 +140,7 @@ pub fn envelope_pays(rpc_result: &Value, expected: &ExpectedPayment<'_>) -> bool
     let Some(b64) = rpc_result.get("envelopeXdr").and_then(Value::as_str) else {
         return false;
     };
-    let Ok(bytes) = crate::governance_code::decode_base64_bounded(b64, 512 * 1024) else {
+    let Ok(bytes) = crate::b64::decode_base64_bounded(b64, 512 * 1024) else {
         return false;
     };
     let Ok(envelope) = TransactionEnvelope::from_xdr(&bytes, Limits::len(bytes.len())) else {

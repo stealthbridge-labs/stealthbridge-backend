@@ -3,9 +3,10 @@ info:
   title: StealthBridge Testnet API
   version: 0.3.0
   description: >
-    Explicitly read-only public Stellar RPC observation and operator-configured
-    corridor discovery. Confidential settlement submission is disabled.
-    No hardcoded quotes, corridors, payment providers or successful payouts.
+    Public, read-only Stellar Testnet observation for the StealthBridge
+    confidential payment app: readiness, network freshness, recipient checks
+    and transaction observation. Private payments are proven and submitted
+    client-side; this API never receives keys, notes, witnesses or proofs.
 servers:
   - url: http://localhost:8080
 paths:
@@ -33,44 +34,6 @@ paths:
         "200": {description: Prometheus text metrics with bounded labels, content: {text/plain: {schema: {type: string}}}}
         "401": {$ref: "#/components/responses/ApiError"}
         "404": {$ref: "#/components/responses/ApiError"}
-  /v1/observer:
-    get:
-      operationId: observerHead
-      summary: Last persisted, opt-in Stellar Testnet ledger checkpoint
-      responses:
-        "200":
-          description: Last observed public ledger metadata (not necessarily fresh)
-          content:
-            application/json:
-              schema: {$ref: "#/components/schemas/LedgerCheckpoint"}
-        "404": {$ref: "#/components/responses/ApiError"}
-        "503": {$ref: "#/components/responses/ApiError"}
-  /v1/wallet/smart-account-kit:
-    get:
-      operationId: smartAccountKitHealth
-      summary: Read-only pinned Stellar Testnet smart-account-kit artifact health
-      description: >
-        One batched getLedgerEntries read across seven public release keys.
-        Testnet identity and a head closed within 180 seconds are required;
-        the entry observation must be within 15 head ledgers. Missing entries
-        are unavailable. Duplicate/unexpected keys and malformed XDR fail closed.
-        Code health requires canonical ContractCodeEntry XDR, independent SHA256
-        of WASM bytes, the embedded hash, pinned release hash, and pinned account
-        WASM size of 48273 bytes. Instance health verifies its key and executable.
-        No customer smart account or factory currently exists. Artifact health
-        is not payment readiness, authorization, recovery or privacy verification.
-        Startup/operator deployment only; users never deploy through this API.
-      responses:
-        "200":
-          description: Fresh upstream artifact observation; inspect every status and disabled flag
-          headers:
-            Cache-Control: {schema: {type: string, const: no-store}, description: Never cache ledger health}
-          content:
-            application/json:
-              schema: {$ref: "#/components/schemas/SmartAccountKitObservation"}
-        "429": {$ref: "#/components/responses/ApiError"}
-        "502": {$ref: "#/components/responses/ApiError"}
-        "503": {$ref: "#/components/responses/ApiError"}
   /v1/wallet/classic-recipient/{address}:
     get:
       operationId: classicRecipientPresence
@@ -105,45 +68,6 @@ paths:
               schema: {$ref: "#/components/schemas/RecipientPresence"}
         "400": {$ref: "#/components/responses/ApiError"}
         "503": {$ref: "#/components/responses/ApiError"}
-  /v1/wallet/contracts/{address}:
-    get:
-      operationId: publicContractInstance
-      summary: Consent-based public Testnet contract-instance read, not smart-wallet authorization
-      parameters:
-        - in: path
-          name: address
-          required: true
-          schema: {type: string, pattern: '^C[A-Z2-7]{55}$'}
-      responses:
-        "200":
-          description: Active contract instance or explicit absence; signer and financial flags false
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: false
-                required: [schema_version, network, source, contract_address, contract_instance_found,
-                  observed_ledger_sequence, executable_wasm_hash, live_until_ledger,
-                  smart_account_verified, signer_authority_verified, privacy_verified,
-                  payment_execution_enabled, fee_collection_enabled]
-                properties:
-                  schema_version: {type: integer, const: 1}
-                  network: {type: string, const: testnet}
-                  source: {type: string, const: stellar-rpc/getLedgerEntries}
-                  contract_address: {type: string, pattern: '^C[A-Z2-7]{55}$'}
-                  contract_instance_found: {type: boolean}
-                  observed_ledger_sequence: {type: integer, minimum: 1}
-                  executable_wasm_hash: {type: [string, 'null']}
-                  live_until_ledger: {type: [integer, 'null']}
-                  smart_account_verified: {type: boolean, const: false}
-                  signer_authority_verified: {type: boolean, const: false}
-                  privacy_verified: {type: boolean, const: false}
-                  payment_execution_enabled: {type: boolean, const: false}
-                  fee_collection_enabled: {type: boolean, const: false}
-        "400": {$ref: "#/components/responses/ApiError"}
-        "429": {$ref: "#/components/responses/ApiError"}
-        "502": {$ref: "#/components/responses/ApiError"}
-        "503": {$ref: "#/components/responses/ApiError"}
   /v1/network:
     get:
       operationId: network
@@ -156,226 +80,6 @@ paths:
               schema: {$ref: "#/components/schemas/NetworkStatus"}
         "429": {$ref: "#/components/responses/ApiError"}
         "502": {$ref: "#/components/responses/ApiError"}
-  /v1/governance/snapshot:
-    get:
-      operationId: governanceSnapshot
-      summary: Same-ledger public Testnet governance snapshot (not payment authority)
-      description: >
-        Combines one validated getLedgerEntries response for three pinned Soroban
-        contract-instance code/admin observations with public historical Horizon
-        deployment receipts. The legacy canonical manifest remains unapproved.
-      responses:
-        "200":
-          description: Read-only evidence; execution, fees, privacy and signer custody remain unverified
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [schema_version, network, source, state, reason,
-                  observed_ledger_sequence, observed_network_head_closed_at_unix,
-                  release, code, administrators, canonical_manifest_attested,
-                  signer_possession_verified, trusted_for_execution, privacy_verified,
-                  payment_execution_enabled, fee_collection_enabled]
-                properties:
-                  schema_version: {type: integer, const: 1}
-                  network: {type: string, const: testnet}
-                  source: {type: string, const: "stellar-rpc+stellar-horizon"}
-                  state: {type: string, enum: [consistent-observations, unverified]}
-                  reason: {type: string, maxLength: 220}
-                  observed_ledger_sequence: {type: integer, minimum: 5244293}
-                  observed_network_head_closed_at_unix: {type: string, pattern: "^[0-9]+$"}
-                  release: {type: object}
-                  code: {type: object}
-                  administrators: {type: object}
-                  canonical_manifest_attested: {type: boolean, const: false}
-                  signer_possession_verified: {type: boolean, const: false}
-                  trusted_for_execution: {type: boolean, const: false}
-                  privacy_verified: {type: boolean, const: false}
-                  payment_execution_enabled: {type: boolean, const: false}
-                  fee_collection_enabled: {type: boolean, const: false}
-        "429": {$ref: "#/components/responses/ApiError"}
-        "502": {$ref: "#/components/responses/ApiError"}
-        "503": {$ref: "#/components/responses/ApiError"}
-  /v1/contracts:
-    get:
-      operationId: contractDiscovery
-      summary: Source-verified Soroban registry interface and undeployed Testnet manifest
-      responses:
-        "200":
-          description: Canonical source manifest + read method inventory; on-chain verification false
-          content:
-            application/json:
-              schema: {$ref: "#/components/schemas/ContractDiscovery"}
-        "503": {$ref: "#/components/responses/ApiError"}
-  /v1/capabilities:
-    get:
-      operationId: capabilities
-      summary: Truthful capability flags, never inferred from RPC liveness
-      responses:
-        "200":
-          description: Current integration flags
-          content:
-            application/json:
-              schema: {$ref: "#/components/schemas/Capabilities"}
-  /v1/platform/modules:
-    get:
-      operationId: platformModules
-      summary: Conservative product feature inventory; does not enable transactions
-      responses:
-        "200":
-          description: Read-only product scope and explicit unavailable features
-          content:
-            application/json:
-              schema: {$ref: "#/components/schemas/PlatformCatalog"}
-  /v1/business/reviews/{organization}/{request_id}:
-    get:
-      operationId: businessReviewStatus
-      summary: Authenticated tenant-scoped review counts, no financial permission
-      description: >-
-        Requires a short-lived, server-issued, network-bound organization read
-        session. Disabled without STEALTHBRIDGE_AUTH_DOMAIN and
-        STEALTHBRIDGE_SESSION_SECRET. Does not expose reviewer identities or
-        payment execution, and does not create review records.
-      security: [{OrganizationReadBearer: []}]
-      parameters:
-        - name: organization
-          in: path
-          required: true
-          schema: {type: string, format: uuid}
-        - name: request_id
-          in: path
-          required: true
-          schema: {type: string, format: uuid}
-      responses:
-        "200":
-          description: Tenant-scoped stored reviewer count; never payment authorization
-          headers:
-            Cache-Control: {schema: {type: string, const: no-store}}
-          content:
-            application/json:
-              schema: {$ref: "#/components/schemas/BusinessReviewStatus"}
-        "401": {$ref: "#/components/responses/ApiError"}
-        "404": {$ref: "#/components/responses/ApiError"}
-        "429": {$ref: "#/components/responses/ApiError"}
-        "503": {$ref: "#/components/responses/ApiError"}
-  /v1/corridors:
-    get:
-      operationId: corridors
-      summary: List enabled, operator-created corridor entries, potentially empty
-      responses:
-        "200":
-          description: Registered enabled corridors
-          content:
-            application/json:
-              schema:
-                type: array
-                items: {$ref: "#/components/schemas/Corridor"}
-        "503": {$ref: "#/components/responses/ApiError"}
-  /v1/corridors/page:
-    get:
-      operationId: corridorPage
-      summary: Read stable keyset pages of enabled, operator-configured corridors
-      parameters:
-        - name: after
-          in: query
-          description: Previous next_cursor UUID; omit on first page
-          schema: {type: string, format: uuid}
-        - name: limit
-          in: query
-          description: Items per page, default 25, maximum 100
-          schema: {type: integer, minimum: 1, maximum: 100, default: 25}
-        - name: origin_country
-          in: query
-          description: Optional uppercase two-letter origin country, metadata only
-          schema: {type: string, pattern: "^[A-Z]{2}$"}
-        - name: destination_country
-          in: query
-          description: Optional uppercase two-letter destination country, metadata only
-          schema: {type: string, pattern: "^[A-Z]{2}$"}
-        - name: privacy_rail
-          in: query
-          description: Operator-declared research rail, not payout eligibility
-          schema: {type: string, enum: [confidential-token, private-payments]}
-      responses:
-        "200":
-          description: Enabled operator-configured corridor page, no FX or payouts
-          content:
-            application/json:
-              schema: {$ref: "#/components/schemas/CorridorPage"}
-        "400": {$ref: "#/components/responses/ApiError"}
-        "503": {$ref: "#/components/responses/ApiError"}
-  /v1/corridors/batch/preflight:
-    get:
-      operationId: corridorBatchPreflight
-      summary: Fresh live dependency observations for one to eight configured corridor IDs (read only)
-      parameters:
-        - name: ids
-          in: query
-          required: true
-          description: One to eight canonical lowercase UUIDs only; no financial or account data
-          schema: {type: string, maxLength: 295}
-      responses:
-        "200":
-          description: Complete, bounded public corridor snapshot and live Testnet/schema readiness; no financial authorization
-          content:
-            application/json:
-              schema: {$ref: "#/components/schemas/CorridorBatchPreflight"}
-        "400": {$ref: "#/components/responses/ApiError"}
-        "503": {$ref: "#/components/responses/ApiError"}
-  /v1/corridors/batch:
-    get:
-      operationId: corridorBatch
-      summary: Read up to eight distinct enabled public corridor IDs; not settlement eligibility
-      parameters:
-        - name: ids
-          in: query
-          required: true
-          description: One to eight comma-separated canonical lowercase UUIDs only
-          schema: {type: string, maxLength: 295}
-      responses:
-        "200":
-          description: Ordered public route metadata with explicit missing IDs; all financial flags false
-          content:
-            application/json:
-              schema: {$ref: "#/components/schemas/CorridorBatch"}
-        "400": {$ref: "#/components/responses/ApiError"}
-        "503": {$ref: "#/components/responses/ApiError"}
-  /v1/corridors/{id}:
-    get:
-      operationId: corridorById
-      summary: Retrieve a single enabled, operator-configured corridor
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema: {type: string, format: uuid}
-      responses:
-        "200":
-          description: Configured enabled corridor, not proof of real partner/liquidity eligibility
-          content:
-            application/json:
-              schema: {$ref: "#/components/schemas/Corridor"}
-        "400": {$ref: "#/components/responses/ApiError"}
-        "404": {$ref: "#/components/responses/ApiError"}
-        "503": {$ref: "#/components/responses/ApiError"}
-  /v1/corridors/{id}/preflight:
-    get:
-      operationId: corridorMetadataPreflight
-      summary: GET-only live Testnet and schema preflight for one enabled corridor (never a payment quote)
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema: {type: string, format: uuid}
-      responses:
-        "200":
-          description: Route metadata, current RPC/schema dependency state, all financial flags false
-          content:
-            application/json:
-              schema: {$ref: "#/components/schemas/CorridorPreflight"}
-        "400": {$ref: "#/components/responses/ApiError"}
-        "404": {$ref: "#/components/responses/ApiError"}
-        "503": {$ref: "#/components/responses/ApiError"}
   /v1/transactions/{hash}:
     get:
       operationId: transactionObservation
@@ -396,12 +100,6 @@ paths:
         "404": {$ref: "#/components/responses/ApiError"}
         "429": {$ref: "#/components/responses/ApiError"}
         "502": {$ref: "#/components/responses/ApiError"}
-  /v1/settlements:
-    post:
-      operationId: disabledSettlement
-      summary: Reserved future authentication-bound settlement command, disabled
-      responses:
-        "501": {$ref: "#/components/responses/ApiError"}
 components:
   securitySchemes:
     OrganizationReadBearer:
@@ -426,114 +124,6 @@ components:
         application/json:
           schema: {$ref: "#/components/schemas/ErrorEnvelope"}
   schemas:
-    SmartAccountKitEntry:
-      type: object
-      additionalProperties: false
-      required: [name, kind, expected_wasm_hash, observed_wasm_hash, status, live_until_ledger, ttl_remaining_ledgers]
-      properties:
-        name:
-          type: string
-          enum: [account_code, webauthn_instance, webauthn_code, threshold_instance, threshold_code, spendingLimit_instance, spendingLimit_code]
-        kind: {type: string, enum: [code, instance]}
-        expected_wasm_hash: {type: string, pattern: '^[0-9a-f]{64}$'}
-        observed_wasm_hash:
-          type: [string, 'null']
-          pattern: '^[0-9a-f]{64}$'
-          description: Independent SHA256 of code bytes, or the instance executable hash
-        status: {type: string, enum: [live, low_ttl, unavailable, mismatch]}
-        live_until_ledger:
-          type: [integer, 'null']
-          minimum: 1
-          maximum: 4294967295
-          description: Null for absent entries or RPC zero TTL; expired positive TTL is preserved
-        ttl_remaining_ledgers:
-          type: [integer, 'null']
-          minimum: 0
-          maximum: 4294967295
-          description: Null for absent, zero-sentinel or expired TTL; never fabricated
-    SmartAccountKitObservation:
-      type: object
-      additionalProperties: false
-      required: [schema_version, network, source, observed_at_unix, observed_ledger_sequence,
-        kit_version, entries, all_entries_healthy, customer_smart_account_factory_deployed,
-        customer_smart_account_created, credential_recovery_verified, privacy_proofs_verified,
-        mainnet_enabled, financial_execution_enabled, operator_managed_deployment]
-      properties:
-        schema_version: {type: integer, const: 1}
-        network: {type: string, const: testnet}
-        source: {type: string, const: stellar-rpc/pinned-smart-account-kit}
-        observed_at_unix: {type: integer, minimum: 1}
-        observed_ledger_sequence: {type: integer, minimum: 1, maximum: 4294967295}
-        kit_version: {type: string, const: 0.10.0}
-        entries:
-          type: array
-          minItems: 7
-          maxItems: 7
-          items: false
-          prefixItems:
-            - allOf:
-                - $ref: "#/components/schemas/SmartAccountKitEntry"
-                - properties:
-                    name: {const: account_code}
-                    kind: {const: code}
-                    expected_wasm_hash: {const: c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1}
-            - allOf:
-                - $ref: "#/components/schemas/SmartAccountKitEntry"
-                - properties:
-                    name: {const: webauthn_instance}
-                    kind: {const: instance}
-                    expected_wasm_hash: {const: e63a030d0f1a1481e36059a4837c433083b33e704c1f9625b7314795b6d72b76}
-            - allOf:
-                - $ref: "#/components/schemas/SmartAccountKitEntry"
-                - properties:
-                    name: {const: webauthn_code}
-                    kind: {const: code}
-                    expected_wasm_hash: {const: e63a030d0f1a1481e36059a4837c433083b33e704c1f9625b7314795b6d72b76}
-            - allOf:
-                - $ref: "#/components/schemas/SmartAccountKitEntry"
-                - properties:
-                    name: {const: threshold_instance}
-                    kind: {const: instance}
-                    expected_wasm_hash: {const: f72a11de6e2d5d2495d98fe61e04cd13544e64156a5a3be83ef8c2e403d14a94}
-            - allOf:
-                - $ref: "#/components/schemas/SmartAccountKitEntry"
-                - properties:
-                    name: {const: threshold_code}
-                    kind: {const: code}
-                    expected_wasm_hash: {const: f72a11de6e2d5d2495d98fe61e04cd13544e64156a5a3be83ef8c2e403d14a94}
-            - allOf:
-                - $ref: "#/components/schemas/SmartAccountKitEntry"
-                - properties:
-                    name: {const: spendingLimit_instance}
-                    kind: {const: instance}
-                    expected_wasm_hash: {const: 9bc17db0a804d6c82231a268c43bac1413650ea92cac0022e0d0a3b66ddc8189}
-            - allOf:
-                - $ref: "#/components/schemas/SmartAccountKitEntry"
-                - properties:
-                    name: {const: spendingLimit_code}
-                    kind: {const: code}
-                    expected_wasm_hash: {const: 9bc17db0a804d6c82231a268c43bac1413650ea92cac0022e0d0a3b66ddc8189}
-        all_entries_healthy:
-          type: boolean
-          description: True only when all seven rows are live with TTL strictly greater than 120960 ledgers
-        customer_smart_account_factory_deployed: {type: boolean, const: false}
-        customer_smart_account_created: {type: boolean, const: false}
-        credential_recovery_verified: {type: boolean, const: false}
-        privacy_proofs_verified: {type: boolean, const: false}
-        mainnet_enabled: {type: boolean, const: false}
-        financial_execution_enabled: {type: boolean, const: false}
-        operator_managed_deployment: {type: boolean, const: true}
-      allOf:
-        - if:
-            properties:
-              all_entries_healthy: {const: true}
-          then:
-            properties:
-              entries:
-                items:
-                  properties:
-                    status: {const: live}
-                    ttl_remaining_ledgers: {type: integer, minimum: 120961}
     ErrorEnvelope:
       type: object
       required: [error, trace_id]
@@ -557,69 +147,8 @@ components:
       properties:
         status: {type: string, enum: [ready, degraded]}
         stellar_rpc: {type: string, enum: [connected, unavailable]}
-        database: {type: string, enum: [connected, unavailable, not-configured]}
+        database: {type: string, enum: [connected, schema-behind, unavailable, not-configured]}
         payments: {type: string, const: disabled}
-    ContractDiscovery:
-      type: object
-      required: [network, source, manifest, public_interface, on_chain_verified, payment_execution_enabled]
-      properties:
-        network: {type: string, const: testnet}
-        source: {type: string, const: stealthbridge-contracts/deployments/testnet/manifest.json}
-        manifest: {type: object}
-        public_interface: {type: object}
-        on_chain_verified: {type: boolean, const: false}
-        payment_execution_enabled: {type: boolean, const: false}
-    Capabilities:
-      type: object
-      required: [payments_enabled, confidential_token_verified, private_payments_verified, fiat_payouts_enabled]
-      properties:
-        payments_enabled: {type: boolean}
-        confidential_token_verified: {type: boolean}
-        private_payments_verified: {type: boolean}
-        fiat_payouts_enabled: {type: boolean}
-    BusinessReviewStatus:
-      type: object
-      required: [organization, request_id, review_count, remaining_reviewers, review_count_met, financial_execution_authorized, signatures_verified, source]
-      properties:
-        organization: {type: string, format: uuid}
-        request_id: {type: string, format: uuid}
-        review_count: {type: integer, minimum: 0, maximum: 4}
-        remaining_reviewers: {type: integer, minimum: 0, maximum: 4}
-        review_count_met: {type: boolean}
-        financial_execution_authorized: {type: boolean, const: false}
-        signatures_verified: {type: boolean, const: false}
-        source: {type: string, const: tenant-review-journal}
-    PlatformModule:
-      type: object
-      required: [id, audiences, availability, description]
-      properties:
-        id: {type: string}
-        audiences:
-          type: array
-          items: {type: string, enum: [consumer, business, developer, partner]}
-        availability: {type: string, enum: [metadata-only, planned, blocked]}
-        description: {type: string}
-    PlatformCatalog:
-      type: object
-      required: [product, network, payment_execution_enabled, privacy_verified, mainnet_enabled, modules]
-      properties:
-        product: {type: string, const: StealthBridge}
-        network: {type: string, const: testnet}
-        payment_execution_enabled: {type: boolean, const: false}
-        privacy_verified: {type: boolean, const: false}
-        mainnet_enabled: {type: boolean, const: false}
-        modules:
-          type: array
-          maxItems: 11
-          items: {$ref: "#/components/schemas/PlatformModule"}
-    LedgerCheckpoint:
-      type: object
-      required: [ledger_sequence, ledger_hash, ledger_closed_at_unix, source]
-      properties:
-        ledger_sequence: {type: integer, minimum: 1}
-        ledger_hash: {type: string, pattern: "^[a-f0-9]{64}$"}
-        ledger_closed_at_unix: {type: string}
-        source: {type: string, const: stellar-rpc}
     NetworkStatus:
       type: object
       required: [network, passphrase, protocol_version, ledger_sequence, ledger_closed_at_unix, ledger_hash, source]
@@ -631,45 +160,6 @@ components:
         ledger_closed_at_unix: {type: string}
         ledger_hash: {type: string}
         source: {type: string, const: stellar-rpc}
-    Corridor:
-      type: object
-      required: [id, origin_country, destination_country, asset_code, privacy_rail]
-      properties:
-        id: {type: string, format: uuid}
-        origin_country: {type: string}
-        destination_country: {type: string}
-        asset_code: {type: string}
-        asset_issuer: {type: [string, "null"]}
-        privacy_rail: {type: string, enum: [confidential-token, private-payments]}
-    CorridorPage:
-      type: object
-      required: [items, next_cursor]
-      properties:
-        items:
-          type: array
-          maxItems: 100
-          items: {$ref: "#/components/schemas/Corridor"}
-        next_cursor: {type: [string, "null"], format: uuid}
-    CorridorBatchPreflight:
-      type: object
-      additionalProperties: false
-      required: [schema_version, network, source, observed_at_unix, batch, network_fresh, ledger_sequence, database_schema_ready, read_only_dependencies_ready, payment_execution_enabled, fee_quote_available, liquidity_verified, issuer_verified, privacy_verified, fiat_payouts_enabled]
-      properties:
-        schema_version: {type: integer, const: 1}
-        network: {type: string, const: testnet}
-        source: {type: string, const: live-batch-metadata-preflight}
-        observed_at_unix: {type: integer, minimum: 1}
-        batch: {$ref: "#/components/schemas/CorridorBatch"}
-        network_fresh: {type: boolean}
-        ledger_sequence: {type: [integer, "null"], minimum: 1}
-        database_schema_ready: {type: boolean}
-        read_only_dependencies_ready: {type: boolean}
-        payment_execution_enabled: {type: boolean, const: false}
-        fee_quote_available: {type: boolean, const: false}
-        liquidity_verified: {type: boolean, const: false}
-        issuer_verified: {type: boolean, const: false}
-        privacy_verified: {type: boolean, const: false}
-        fiat_payouts_enabled: {type: boolean, const: false}
     ClassicRecipientPresence:
       type: object
       additionalProperties: false
@@ -701,51 +191,6 @@ components:
         recipient_asset_eligibility_verified: {type: boolean, const: false}
         privacy_verified: {type: boolean, const: false}
         payment_execution_enabled: {type: boolean, const: false}
-    CorridorBatch:
-      type: object
-      additionalProperties: false
-      required: [schema_version, network, source, requested_ids, items, missing_ids, all_configured, payment_execution_enabled, privacy_verified, fiat_payouts_enabled]
-      properties:
-        schema_version: {type: integer, const: 1}
-        network: {type: string, const: testnet}
-        source: {type: string, const: operator-corridor-batch}
-        requested_ids:
-          type: array
-          minItems: 1
-          maxItems: 8
-          items: {type: string, format: uuid}
-        items:
-          type: array
-          maxItems: 8
-          items: {$ref: "#/components/schemas/Corridor"}
-        missing_ids:
-          type: array
-          maxItems: 8
-          items: {type: string, format: uuid}
-        all_configured: {type: boolean}
-        payment_execution_enabled: {type: boolean, const: false}
-        privacy_verified: {type: boolean, const: false}
-        fiat_payouts_enabled: {type: boolean, const: false}
-    CorridorPreflight:
-      type: object
-      additionalProperties: false
-      required: [schema_version, network, source, observed_at_unix, corridor, network_fresh, ledger_sequence, database_schema_ready, read_only_dependencies_ready, payment_execution_enabled, fee_quote_available, liquidity_verified, issuer_verified, privacy_verified, fiat_payouts_enabled]
-      properties:
-        schema_version: {type: integer, const: 1}
-        network: {type: string, const: testnet}
-        source: {type: string, const: live-corridor-metadata-preflight}
-        observed_at_unix: {type: integer, minimum: 1}
-        corridor: {$ref: "#/components/schemas/Corridor"}
-        network_fresh: {type: boolean}
-        ledger_sequence: {type: [integer, "null"], minimum: 1}
-        database_schema_ready: {type: boolean}
-        read_only_dependencies_ready: {type: boolean}
-        payment_execution_enabled: {type: boolean, const: false}
-        fee_quote_available: {type: boolean, const: false}
-        liquidity_verified: {type: boolean, const: false}
-        issuer_verified: {type: boolean, const: false}
-        privacy_verified: {type: boolean, const: false}
-        fiat_payouts_enabled: {type: boolean, const: false}
     TransactionObservation:
       type: object
       required: [hash, status, ledger, closed_at_unix, latest_ledger, source]

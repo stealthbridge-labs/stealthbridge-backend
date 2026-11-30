@@ -2,7 +2,7 @@
 //! Supports canonical Stellar G..., M..., C..., and CAP-84 W... addresses.
 //! Never verifies recipient identity, asset trustlines, or enables execution.
 
-use crate::{customer_ciphertext_vault::authorize_account_request, server::AppState, wallet};
+use crate::{account_auth::authorize_account_request, server::AppState, wallet};
 use axum::{
     body::Bytes,
     extract::State,
@@ -392,13 +392,9 @@ mod tests {
     }
 
     #[test]
-    fn payable_matches_what_the_payment_path_can_encode() {
-        use crate::smart_account_payments::address_scval;
-        let g = "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX";
-        let c = "CAUJ5FMGDISNYEU7T6EQDYRLFF7CVC5F2PXJVEHQHY7HM275I2X6ITH6";
-        for (addr, kind) in [(g, "classic"), (c, "contract")] {
+    fn muxed_recipients_are_never_payable() {
+        for kind in ["classic", "contract"] {
             assert!(payable_kind(kind));
-            assert!(address_scval(addr).is_some());
         }
         assert!(!payable_kind("muxed-classic"));
         assert!(!payable_kind("muxed-contract"));

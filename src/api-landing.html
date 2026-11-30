@@ -29,22 +29,19 @@ footer a{color:#c0eddc}code{font-family:ui-monospace,monospace}
 <main>
 <div class="brand"><span class="symbol" aria-hidden="true">↗</span><span>StealthBridge <span style="color:#93c7b9">/ Infrastructure</span></span></div>
 <div class="kicker">Stellar Testnet · Public API</div>
-<h1>Cross-border infrastructure, by design.</h1>
-<p>This is the public read-only API for StealthBridge. Explore network observations, available corridor metadata, and contract governance information. Private business data and operator controls require separate authorization.</p>
-<div class="pills"><span class="pill">Rust / Axum</span><span class="pill">Stellar Testnet</span><span class="pill">Financial execution disabled</span></div>
+<h1>Private stablecoin payments on Stellar.</h1>
+<p>This is the public read-only API for StealthBridge. Private payments are proven and submitted on the customer's device; this API never receives keys, notes, witnesses or proofs. Account data requires a signed-in session.</p>
+<div class="pills"><span class="pill">Rust / Axum</span><span class="pill">Stellar Testnet</span><span class="pill">No server-side payments</span></div>
 <section aria-label="Public API routes">
 <div class="grid">
 <a class="tile" href="/health"><strong>Process health</strong><code>GET /health</code></a>
 <a class="tile" href="/ready"><strong>Dependency readiness</strong><code>GET /ready</code></a>
 <a class="tile" href="/v1/network"><strong>Current Testnet ledger</strong><code>GET /v1/network</code></a>
-<a class="tile" href="/v1/corridors/page?limit=25"><strong>Configured payment corridors</strong><code>GET /v1/corridors/page</code></a>
-<a class="tile" href="/v1/capabilities"><strong>Platform capabilities</strong><code>GET /v1/capabilities</code></a>
-<a class="tile" href="/v1/governance/release"><strong>Public governance release</strong><code>GET /v1/governance/release</code></a>
-<a class="tile" href="/v1/platform/modules"><strong>Platform modules</strong><code>GET /v1/platform/modules</code></a>
+<a class="tile" href="/v1/diagnostics/features"><strong>Feature readiness</strong><code>GET /v1/diagnostics/features</code></a>
 <a class="tile" href="/v1"><strong>Machine-readable API directory</strong><code>GET /v1</code></a>
 </div>
 </section>
-<div class="note"><strong>Engineering status ≠ payment availability.</strong><p>A healthy API or observed governance deployment does not establish private payments, compliant fiat payouts, issuer verification, or permission to move funds. Payment submission and fee collection remain disabled.</p></div>
+<div class="note"><strong>Liveness is not payment readiness.</strong><p>Stellar Testnet only, with test assets. The shielded pool is unaudited; deposits and withdrawals are public, and so is the address that makes a private payment.</p></div>
 <footer><span>© StealthBridge · Public infrastructure</span><a href="https://stealthbridge.vercel.app/">Open StealthBridge product ↗</a></footer>
 </main>
 </body>

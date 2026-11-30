@@ -1,9 +1,6 @@
-use stealthbridge_backend::{
-    ledger_events, privacy_commitment, smart_account,
-    wallet::{
-        self, parse_canonical_stellar_address, resolve_classic_recipient_account,
-        resolve_contract_recipient, StellarAddress,
-    },
+use stealthbridge_backend::wallet::{
+    self, parse_canonical_stellar_address, resolve_classic_recipient_account,
+    resolve_contract_recipient, StellarAddress,
 };
 use stellar_xdr::{LedgerHeader, Limits, ReadXdr, ScAddress, WriteXdr};
 
@@ -68,14 +65,12 @@ fn decodes_live_protocol_30_header_and_cap84_scaddress_xdr() {
 #[test]
 fn classic_contract_muxed_and_w_address_compatibility_vectors() {
     assert!(wallet::decode_account_address(G).is_some());
-    assert!(ledger_events::valid_contract_id(C));
-    assert!(smart_account::instance_ledger_key(C).is_some());
+    assert!(stealthbridge_backend::relayer::contract_hash(C).is_some());
 
     // Classic G-only and C-only validators must keep excluding muxed forms directly.
     assert!(wallet::decode_account_address(M).is_none());
     assert!(wallet::decode_account_address(W).is_none());
-    assert!(!ledger_events::valid_contract_id(W));
-    assert!(smart_account::instance_ledger_key(W).is_none());
+    assert!(stealthbridge_backend::relayer::contract_hash(W).is_none());
 
     assert!(matches!(
         parse_canonical_stellar_address(G),
@@ -125,100 +120,5 @@ fn classic_contract_muxed_and_w_address_compatibility_vectors() {
         assert!(parse_canonical_stellar_address(bad).is_none(), "{bad}");
         assert!(resolve_classic_recipient_account(bad).is_none(), "{bad}");
         assert!(resolve_contract_recipient(bad).is_none(), "{bad}");
-    }
-}
-
-#[test]
-fn privacy_review_commitment_accepts_canonical_m_and_w_recipients_but_keeps_g_sender() {
-    let sender = "GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX";
-    for recipient in [M, W, W_MAX] {
-        let draft = privacy_commitment::ReviewDraft {
-            corridor_id: "a12ef783-d60b-4427-aa62-d2562acd4cef",
-            origin_country: "NG",
-            destination_country: "GB",
-            asset_code: "USDC",
-            asset_issuer: Some(sender),
-            privacy_rail: "confidential-token",
-            sender,
-            recipient,
-            amount: "10.5",
-            reference: "INV_P30",
-        };
-        let canonical = privacy_commitment::canonical_review_draft(&draft)
-            .expect("accept M/W recipient in canonical review");
-        assert!(canonical.contains(&format!("recipient:{recipient}\n")));
-        assert!(privacy_commitment::digest_review_draft(&draft, &"a1".repeat(32)).is_ok());
-    }
-
-    // Senders and classic issuers remain G-only.
-    let bad_sender = privacy_commitment::ReviewDraft {
-        corridor_id: "a12ef783-d60b-4427-aa62-d2562acd4cef",
-        origin_country: "NG",
-        destination_country: "GB",
-        asset_code: "USDC",
-        asset_issuer: Some(sender),
-        privacy_rail: "confidential-token",
-        sender: M,
-        recipient: W,
-        amount: "10.5",
-        reference: "INV_P30",
-    };
-    assert!(privacy_commitment::canonical_review_draft(&bad_sender).is_err());
-}
-
-mod postgres_tests {
-    use super::*;
-    use sqlx::PgPool;
-    use uuid::Uuid;
-
-    #[tokio::test]
-    async fn postgres_schema_supports_69_char_muxed_and_w_addresses_and_protects_g_owners() {
-        let url = std::env::var("DATABASE_URL").expect("CI PostgreSQL required");
-        let pool = PgPool::connect(&url).await.expect("connection");
-        sqlx::migrate!("./migrations")
-            .run(&pool)
-            .await
-            .expect("migrations");
-
-        let org_id = Uuid::new_v4();
-        sqlx::query("INSERT INTO organizations(id, display_name) VALUES ($1, 'PROTOCOL30_ORG')")
-            .bind(org_id)
-            .execute(&pool)
-            .await
-            .expect("org fixture");
-
-        // Generic membership / issuer columns accept 69-char M... and W... identities.
-        for addr in [M, W] {
-            sqlx::query(
-                "INSERT INTO organization_members(organization_id, subject, role) VALUES ($1, $2, 'viewer')",
-            )
-            .bind(org_id)
-            .bind(addr)
-            .execute(&pool)
-            .await
-            .expect("69-char M/W subject allowed");
-        }
-
-        let corridor_id = Uuid::new_v4();
-        sqlx::query(
-            "INSERT INTO corridors(id, origin_country, destination_country, asset_code, asset_issuer, privacy_rail) \
-             VALUES ($1, 'NG', 'GB', 'USDC', $2, 'confidential-token')",
-        )
-        .bind(corridor_id)
-        .bind(W)
-        .execute(&pool)
-        .await
-        .expect("69-char issuer width supported");
-
-        // Owner-scoped classic tables reject 69-char M/W addresses at the DB constraint layer.
-        for bad_owner in [M, W] {
-            assert!(sqlx::query(
-                "INSERT INTO customer_profiles(account_address, display_name, use_case) VALUES ($1, 'Muxed', 'personal')",
-            )
-            .bind(bad_owner)
-            .execute(&pool)
-            .await
-            .is_err());
-        }
     }
 }

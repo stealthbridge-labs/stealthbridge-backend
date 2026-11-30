@@ -18,7 +18,7 @@
 //! checks here bound what StealthBridge pays for: they are not ownership proofs.
 
 use crate::{
-    customer_ciphertext_vault::authorize_account_request,
+    account_auth::authorize_account_request,
     relayer::{self, RelayError},
     server::AppState,
 };
@@ -143,7 +143,18 @@ pub fn contract_bytes(c: &str) -> Option<[u8; 32]> {
 
 /// Release gate for the Personal privacy rail. Changing this needs a GO in
 /// the canonical privacy lock and ADR-0008's sender rule in the client.
-pub const PERSONAL_PRIVACY_RAIL_ENABLED: bool = false;
+pub const fn personal_rail_enabled_on_testnet() -> bool {
+    false
+}
+
+/// Whether a fee-sponsoring relayer key is configured and parses. The key is
+/// never returned.
+pub fn relayer_configured() -> bool {
+    std::env::var("STEALTHBRIDGE_RELAYER_SECRET")
+        .ok()
+        .and_then(|s| relayer::relayer_key(&s))
+        .is_some()
+}
 
 pub fn pinned_pools() -> Vec<PoolRule> {
     TESTNET_POOLS
@@ -167,7 +178,7 @@ impl Policy {
             // The Personal privacy rail is NO_GO (ADR-0007, privacy lock v2):
             // production sponsors no shielded-pool call. `pinned_pools()` keeps
             // the reviewed rules for tests and for enablement after a GO.
-            pools: if PERSONAL_PRIVACY_RAIL_ENABLED {
+            pools: if personal_rail_enabled_on_testnet() {
                 pinned_pools()
             } else {
                 vec![]
@@ -501,7 +512,7 @@ async fn executable(
     let Some(xdr) = r["entries"][0]["xdr"].as_str() else {
         return Ok(None);
     };
-    let bytes = crate::governance_code::decode_base64_bounded(xdr, 64 * 1024).map_err(|_| ())?;
+    let bytes = crate::b64::decode_base64_bounded(xdr, 64 * 1024).map_err(|_| ())?;
     match LedgerEntryData::from_xdr(&bytes, Limits::len(bytes.len())).map_err(|_| ())? {
         LedgerEntryData::ContractData(d) => match d.val {
             ScVal::ContractInstance(i) => Ok(Some(i.executable)),
@@ -567,7 +578,7 @@ fn fail(code: &str, status: StatusCode) -> Response {
 }
 
 fn decode<T: ReadXdr>(b64: &str) -> Option<T> {
-    let bytes = crate::governance_code::decode_base64_bounded(b64, MAX_FIELD_BYTES).ok()?;
+    let bytes = crate::b64::decode_base64_bounded(b64, MAX_FIELD_BYTES).ok()?;
     T::from_xdr(&bytes, Limits::len(bytes.len())).ok()
 }
 
@@ -673,7 +684,7 @@ pub async fn relay(
         Ok(p) => p,
         Err(_) => return fail("NETWORK_UNAVAILABLE", StatusCode::BAD_GATEWAY),
     };
-    if passphrase != crate::smart_account_kit::TESTNET && !relayer::local_network_allowed() {
+    if passphrase != crate::relayer::TESTNET_PASSPHRASE && !relayer::local_network_allowed() {
         return fail("NETWORK_NOT_ALLOWED", StatusCode::FORBIDDEN);
     }
     let policy = Policy::testnet();
@@ -1211,7 +1222,7 @@ mod tests {
 
     #[test]
     fn production_policy_sponsors_no_pool_call_while_the_rail_is_no_go() {
-        const { assert!(!PERSONAL_PRIVACY_RAIL_ENABLED) };
+        const { assert!(!personal_rail_enabled_on_testnet()) };
         let p = Policy::testnet();
         assert!(p.pools.is_empty());
         assert_eq!(pinned_pools().len(), 4);

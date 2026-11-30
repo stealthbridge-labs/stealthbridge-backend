@@ -45,37 +45,7 @@ jobs:
       - run: cargo fmt --all
       - run: cargo test --all-targets --locked
       - run: cargo clippy --all-targets --locked -- -D warnings
-      - name: Check out reviewed SDK for real journal payload compatibility
-        uses: actions/checkout@v4
-        with:
-          repository: stealthbridge-labs/stealthbridge-sdk
-          ref: 056f2f43ced389c9e109d17c9ccb33a3f26bb706
-          path: compat-sdk
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - name: Build independent SDK consumer
-        working-directory: compat-sdk
-        run: npm ci --ignore-scripts && npm run build
-      - name: Parse real journal and instruction HTTP responses with the reviewed SDK
-        env:
-          STEALTHBRIDGE_SDK_ENTRY: ${{ github.workspace }}/compat-sdk/dist/index.js
-        run: cargo test --locked --test journal_integration --test payment_instruction_http -- --nocapture
-      - name: Test live-ledger freshness and safe degraded behavior
-        run: python3 -m unittest scripts/test_smoke_testnet_http.py
-      - name: Regression tests for canonical manifest and consumer API compatibility
-        run: python3 -m unittest scripts/test_manifest_parity.py scripts/test_verify_consumer_contracts.py
-      - name: Check backend API against pinned SDK and frontend source
-        env:
-          STEALTHBRIDGE_SDK_REF: 056f2f43ced389c9e109d17c9ccb33a3f26bb706
-          STEALTHBRIDGE_FRONTEND_REF: e1ab14d7f8359fe4c34016c11b1f0f2554a845c6
-        run: python3 scripts/verify_consumer_contracts.py
-      - name: Check real deployed governance evidence against reviewed contracts commit
+      - name: Migration set and readiness parity
         run: |
-          python3 -m unittest scripts/test_check_governance_release.py
-          python3 scripts/check_governance_release.py
-      - name: Verify deployment snapshot matches pinned undeployed contracts source
-        env:
-          STEALTHBRIDGE_CONTRACTS_REF: 4c01631028bde15385a0e73e39c5c635dca17b35
-        run: python3 scripts/verify_manifest.py
+          python3 scripts/validate_migrations.py
+          python3 -m unittest scripts/test_validate_migrations.py

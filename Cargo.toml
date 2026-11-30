@@ -39,14 +39,6 @@ name = "api-server"
 path = "src/main.rs"
 
 [[bin]]
-name = "ledger-observer"
-path = "src/bin/ledger-observer.rs"
-
-[[bin]]
-name = "payment-worker"
-path = "src/bin/payment-worker.rs"
-
-[[bin]]
 name = "runtime-probe"
 path = "api/runtime-probe.rs"
 
