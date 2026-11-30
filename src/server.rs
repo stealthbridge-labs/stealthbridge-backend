@@ -1211,7 +1211,8 @@ mod tests {
         assert_eq!(body["network"], "testnet");
         // No database: nothing schema-backed may be reported active.
         assert_ne!(body["features"]["account_beneficiaries"], "active");
-        assert_eq!(body["features"]["private_payments"], "unavailable");
+        // The Personal rail runs on Testnet (CLAUDE.md section 3).
+        assert_eq!(body["features"]["private_payments"], "testnet");
         // Public body names features only: no table or env var names leak.
         let text = body.to_string();
         assert!(

@@ -141,10 +141,13 @@ pub fn contract_bytes(c: &str) -> Option<[u8; 32]> {
     }
 }
 
-/// Release gate for the Personal privacy rail. Changing this needs a GO in
-/// the canonical privacy lock and ADR-0008's sender rule in the client.
+/// The Personal shielded-pool rail runs on Testnet with test assets (privacy
+/// lock `release.testnet = enabled-test-assets`). NO_GO governs mainnet only
+/// (workspace CLAUDE.md section 3); this relay refuses every network except
+/// Testnet and an explicitly allowed local network, so it cannot sponsor a
+/// mainnet pool call.
 pub const fn personal_rail_enabled_on_testnet() -> bool {
-    false
+    true
 }
 
 /// Whether a fee-sponsoring relayer key is configured and parses. The key is
@@ -175,9 +178,9 @@ impl Policy {
             deploy_wasm: wasm,
             deployers: vec![shared_deployer()],
             verifiers: vec![contract_bytes(TESTNET_WEBAUTHN_VERIFIER).expect("pinned verifier")],
-            // The Personal privacy rail is NO_GO (ADR-0007, privacy lock v2):
-            // production sponsors no shielded-pool call. `pinned_pools()` keeps
-            // the reviewed rules for tests and for enablement after a GO.
+            // Testnet policy: only the locked pools, each with its pinned
+            // token and code (privacy lock v2). The sender rule
+            // (POOL_SENDER_LINKABLE, ADR-0008) still applies.
             pools: if personal_rail_enabled_on_testnet() {
                 pinned_pools()
             } else {
@@ -426,7 +429,7 @@ fn classify_pool_transact(
     p: &Policy,
 ) -> Result<Plan, Reject> {
     if p.pools.is_empty() {
-        return Err(Reject::Forbidden("PRIVACY_RAIL_NO_GO"));
+        return Err(Reject::Forbidden("PRIVACY_RAIL_UNAVAILABLE"));
     }
     let pool = contract_of(&call.contract_address).ok_or(Reject::Forbidden("POOL_NOT_ALLOWED"))?;
     let rule = p
@@ -1221,17 +1224,27 @@ mod tests {
     }
 
     #[test]
-    fn production_policy_sponsors_no_pool_call_while_the_rail_is_no_go() {
-        const { assert!(!personal_rail_enabled_on_testnet()) };
+    fn testnet_policy_allows_exactly_the_locked_pools() {
+        // Regression (CLAUDE.md section 3): the Testnet policy used to sponsor
+        // no pool call at all because NO_GO was applied to Testnet.
+        const { assert!(personal_rail_enabled_on_testnet()) };
         let p = Policy::testnet();
-        assert!(p.pools.is_empty());
-        assert_eq!(pinned_pools().len(), 4);
+        assert_eq!(p.pools.len(), 4);
+        assert_eq!(p.pools, pinned_pools());
+        // A pool outside the lock is still refused.
         let call = transact_call(0x50, c(0x44), 13);
         let e = pool_entry(&call, c(0x44), vec![sac_transfer(0x33, c(0x44), 0x50, 13)]);
         assert_eq!(
             classify(&HostFunction::InvokeContract(call), &[e], &p),
-            Err(Reject::Forbidden("PRIVACY_RAIL_NO_GO"))
+            Err(Reject::Forbidden("POOL_NOT_ALLOWED"))
         );
+    }
+
+    #[test]
+    fn the_relay_refuses_mainnet() {
+        assert!(!relayer::allowed_network(
+            "Public Global Stellar Network ; September 2015"
+        ));
     }
 
     #[test]

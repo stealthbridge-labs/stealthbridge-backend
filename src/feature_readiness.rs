@@ -9,8 +9,11 @@
 //!   (migration 202611200001). Either one alone is not usable.
 //! * `relay`: a fee-sponsoring relayer key is configured. The key itself is
 //!   never read into the response.
-//! * `private_payments`: follows the relay's rail gate; "unavailable" until
-//!   the rail is scoped to Testnet.
+//! * `private_payments`: `"testnet"` when this deployment serves Stellar
+//!   Testnet, where the Personal shielded-pool rail runs with test assets
+//!   (privacy lock `release.testnet`). Proving and submission happen on the
+//!   customer's device; this is not a server capability. Mainnet is NO_GO and
+//!   this service refuses any other network.
 //!
 //! The response is public: it names features and states, never tables,
 //! environment variable names, keys or counts. Its shape is closed so the
@@ -190,9 +193,14 @@ mod tests {
     }
 
     #[test]
-    fn private_payments_follow_the_rail_gate() {
+    fn private_payments_are_testnet_only() {
+        // Regression (CLAUDE.md section 3): this used to be a constant "unavailable".
         assert_eq!(
             project(obs(None, false, false, true)).private_payments,
+            "testnet"
+        );
+        assert_eq!(
+            project(obs(None, false, true, false)).private_payments,
             "unavailable"
         );
     }
@@ -210,7 +218,7 @@ mod tests {
         assert_eq!(f.len(), 3);
         assert_eq!(f["account_beneficiaries"], "active");
         assert_eq!(f["relay"], "configured");
-        assert_eq!(f["private_payments"], "unavailable");
+        assert_eq!(f["private_payments"], "testnet");
         assert_eq!(body.as_object().unwrap().len(), 4);
     }
 }
