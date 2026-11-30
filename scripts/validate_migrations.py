@@ -12,7 +12,7 @@ SCHEMA_RE=re.compile(r"const REQUIRED_SCHEMA_VERSIONS: \[i64; (\d+)\] = \[([\s\S
 # The private draft vault is opt-in and is not part of the existing
 # production readiness contract until the protected migration is applied.
 # Do not block unrelated network and catalog reads on an unreleased vault.
-OPTIONAL_MIGRATIONS=(202611040001,202611120001,202611190001,202611200001,202611200002,202611240001,202611240002,202611250001,202611290001)
+OPTIONAL_MIGRATIONS=(202611040001,202611120001,202611190001,202611200001,202611200002,202611240001,202611240002,202611250001,202611290001,202612010001)
 ADDITIVE_ONLY=(202610130001,202610130002,202610150001,202610210001,202610270001,*OPTIONAL_MIGRATIONS)
 REQUIRED_TABLES=(
     "organization_invitations",
@@ -89,6 +89,13 @@ def validate_sources(files,server):
                          "payout_status IN('not_applicable','awaiting_payout','paid_out','payout_failed')",
                          "octet_length(payload::text) <= 2048"):
                 require(item in source, f"payment lifecycle migration missing bound: {item}")
+        if version == 202612010001:
+            for item in ("business_payment_requests", "business_payment_decisions", "business_payment_events",
+                         "business_payment_receipts", "PRIMARY KEY(organization_id, request_id, member)",
+                         "CHECK((status = 'executing') = (payment_id IS NOT NULL))",
+                         "REFERENCES account_smart_account_deployments(account_address, contract_address)",
+                         "nonce UUID PRIMARY KEY"):
+                require(item in source, f"business payments migration missing bound: {item}")
         if version in ADDITIVE_ONLY:
             require("CREATE TABLE IF NOT EXISTS" in source
                     or re.search(r"CREATE (UNIQUE )?INDEX IF NOT EXISTS", source) is not None,

@@ -32,6 +32,7 @@ pub mod webhook;
 
 pub mod account_beneficiaries;
 pub mod account_operations;
+pub mod business_payments;
 pub mod feature_readiness;
 pub mod oz_relay;
 pub mod payment_instructions;

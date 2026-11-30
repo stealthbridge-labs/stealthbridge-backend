@@ -1917,6 +1917,7 @@ async fn diagnostic_responses(request: Request<Body>, next: Next) -> Response {
             || path == "/v1/account/smart-accounts/deployments"
             || path == "/v1/account/smart-accounts/payments"
             || path == "/v1/account/smart-accounts/balances"
+            || (path.starts_with("/v1/account/organizations/") && path.ends_with("/payments"))
         {
             to_bytes(body, 64 * 1024)
                 .await
@@ -2154,6 +2155,12 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/account/organizations/{id}/team",
             get(crate::organization_team::get_organization_team),
+        )
+        .route(
+            "/v1/account/organizations/{id}/payments",
+            get(crate::business_payments::get)
+                .post(crate::business_payments::post)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
         )
         .route(
             "/v1/account/team-invites",

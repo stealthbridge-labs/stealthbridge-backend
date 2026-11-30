@@ -11,6 +11,7 @@
 //!   outbox event. Without them payments still work, without idempotency.
 //! * `account_beneficiaries`: the server flag is on **and** the table exists
 //!   (migration 202611200001). Either one alone is not usable.
+//! * `business_payments`: the server flag **and** migration 202612010001.
 //! * `smart_account_payments`: a relayer key is configured. The key itself is
 //!   never read into the response.
 //!
@@ -63,6 +64,8 @@ pub enum Configured {
 pub struct Features {
     pub payment_lifecycle: SchemaFeature,
     pub account_beneficiaries: FlaggedFeature,
+    /// Maker-checker business payments: flag AND migration 202612010001.
+    pub business_payments: FlaggedFeature,
     pub smart_account_payments: Configured,
     /// Always "unavailable": both private rails are NO_GO (ADR-0002, ADR-0008).
     pub private_payments: &'static str,
@@ -82,6 +85,8 @@ pub struct Observed {
     pub lifecycle_tables: Option<bool>,
     pub beneficiaries_table: Option<bool>,
     pub beneficiaries_flag: bool,
+    pub business_tables: Option<bool>,
+    pub business_flag: bool,
     pub relayer_configured: bool,
 }
 
@@ -92,17 +97,20 @@ pub fn project(o: Observed) -> Features {
         Some(false) => SchemaFeature::SchemaMissing,
         None => SchemaFeature::DatabaseUnavailable,
     };
+    let flagged = |flag: bool, t: Option<bool>| {
+        if !flag {
+            return FlaggedFeature::Disabled;
+        }
+        match schema(t) {
+            SchemaFeature::Active => FlaggedFeature::Active,
+            SchemaFeature::SchemaMissing => FlaggedFeature::SchemaMissing,
+            SchemaFeature::DatabaseUnavailable => FlaggedFeature::DatabaseUnavailable,
+        }
+    };
     Features {
         payment_lifecycle: schema(o.lifecycle_tables),
-        account_beneficiaries: if !o.beneficiaries_flag {
-            FlaggedFeature::Disabled
-        } else {
-            match schema(o.beneficiaries_table) {
-                SchemaFeature::Active => FlaggedFeature::Active,
-                SchemaFeature::SchemaMissing => FlaggedFeature::SchemaMissing,
-                SchemaFeature::DatabaseUnavailable => FlaggedFeature::DatabaseUnavailable,
-            }
-        },
+        account_beneficiaries: flagged(o.beneficiaries_flag, o.beneficiaries_table),
+        business_payments: flagged(o.business_flag, o.business_tables),
         smart_account_payments: if o.relayer_configured {
             Configured::Configured
         } else {
@@ -133,7 +141,7 @@ async fn tables_exist(db: &PgPool, sql: &'static str) -> Option<bool> {
 /// Probe the schema-backed features. Public so the isolated-database test
 /// can check the SQL against real migrations.
 pub async fn observe(db: Option<&PgPool>) -> Features {
-    let (lifecycle, beneficiaries) = match db {
+    let (lifecycle, beneficiaries, business) = match db {
         Some(db) => tokio::join!(
             tables_exist(
                 db,
@@ -145,13 +153,22 @@ pub async fn observe(db: Option<&PgPool>) -> Features {
                 db,
                 "SELECT to_regclass('account_beneficiaries') IS NOT NULL"
             ),
+            tables_exist(
+                db,
+                "SELECT to_regclass('business_payment_requests') IS NOT NULL
+                    AND to_regclass('business_payment_decisions') IS NOT NULL
+                    AND to_regclass('business_payment_events') IS NOT NULL
+                    AND to_regclass('business_payment_receipts') IS NOT NULL",
+            ),
         ),
-        None => (None, None),
+        None => (None, None, None),
     };
     project(Observed {
         lifecycle_tables: lifecycle,
         beneficiaries_table: beneficiaries,
         beneficiaries_flag: crate::account_beneficiaries::enabled(),
+        business_tables: business,
+        business_flag: crate::business_payments::enabled(),
         relayer_configured: crate::smart_account_payments::configured(),
     })
 }
@@ -182,6 +199,8 @@ mod tests {
             lifecycle_tables: l,
             beneficiaries_table: b,
             beneficiaries_flag: flag,
+            business_tables: b,
+            business_flag: flag,
             relayer_configured: relayer,
         }
     }
@@ -246,7 +265,8 @@ mod tests {
         })
         .unwrap();
         let f = body["features"].as_object().unwrap();
-        assert_eq!(f.len(), 4);
+        assert_eq!(f.len(), 5);
+        assert_eq!(f["business_payments"], "active");
         assert_eq!(f["payment_lifecycle"], "schema-missing");
         assert_eq!(f["account_beneficiaries"], "active");
         assert_eq!(f["smart_account_payments"], "configured");

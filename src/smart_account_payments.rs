@@ -809,6 +809,16 @@ fn fail(code: &str, status: StatusCode) -> Response {
     reply(json!({ "code": code }), status)
 }
 
+fn business_failure(code: &'static str) -> Response {
+    let status = match code {
+        "BUSINESS_REQUEST_NOT_FOUND" => StatusCode::NOT_FOUND,
+        "ROLE_CANNOT_EXECUTE" => StatusCode::FORBIDDEN,
+        "SERVICE_UNAVAILABLE" => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::CONFLICT,
+    };
+    fail(code, status)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, tag = "action", rename_all = "snake_case")]
 pub enum PaymentAction {
@@ -821,6 +831,10 @@ pub enum PaymentAction {
         /// payment; reusing it for a different request is refused.
         #[serde(default)]
         idempotency_key: Option<String>,
+        /// An approved business payment request this payment executes. The
+        /// request must match exactly and is linked in the same transaction.
+        #[serde(default)]
+        business_request_id: Option<Uuid>,
     },
     Submit {
         id: Uuid,
@@ -887,6 +901,7 @@ struct PrepareRequest {
     asset: String,
     amount: i64,
     idempotency_key: Option<String>,
+    business_request_id: Option<Uuid>,
 }
 
 /// The response for a replayed idempotency key: the same payment. While it
@@ -960,6 +975,7 @@ async fn prepare(
         asset,
         amount,
         idempotency_key,
+        business_request_id,
     } = req;
     if idempotency_key
         .as_deref()
@@ -981,6 +997,29 @@ async fn prepare(
         Ok(None) => return fail("SMART_ACCOUNT_NOT_FOUND", StatusCode::NOT_FOUND),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
+    let asset_id = asset.id();
+    let business = business_request_id.map(|request| crate::business_payments::Execution {
+        request,
+        account,
+        contract: &contract,
+        destination: &destination,
+        asset: &asset_id,
+        amount,
+    });
+    if let Some(b) = &business {
+        // Fail fast, before simulating, when the request cannot execute.
+        if !crate::business_payments::enabled() {
+            return fail("BUSINESS_PAYMENTS_DISABLED", StatusCode::NOT_FOUND);
+        }
+        let Ok(mut check) = db.begin().await else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let checked = crate::business_payments::guard_execution(&mut check, b, None, stamp).await;
+        let _ = check.rollback().await;
+        if let Err(code) = checked {
+            return business_failure(code);
+        }
+    }
     let tracked = lifecycle::schema_ready(db).await;
     let digest = lifecycle::request_digest(account, &contract, &destination, &asset.id(), amount);
     if let (true, Some(key)) = (tracked, idempotency_key.as_deref()) {
@@ -1067,6 +1106,15 @@ async fn prepare(
     .await;
     if inserted.is_err() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if let Some(b) = &business {
+        // Re-checked with the request and membership locked, then linked.
+        if let Err(code) =
+            crate::business_payments::guard_execution(&mut txn, b, Some(id), stamp).await
+        {
+            let _ = txn.rollback().await;
+            return business_failure(code);
+        }
     }
     if tracked {
         let created = lifecycle::record_created(
@@ -1431,6 +1479,7 @@ pub async fn post(State(state): State<Arc<AppState>>, headers: HeaderMap, body: 
             asset,
             amount_stroops,
             idempotency_key,
+            business_request_id,
         } => {
             let req = PrepareRequest {
                 contract: contract_address,
@@ -1438,6 +1487,7 @@ pub async fn post(State(state): State<Arc<AppState>>, headers: HeaderMap, body: 
                 asset,
                 amount: amount_stroops,
                 idempotency_key,
+                business_request_id,
             };
             prepare(&state, db, &cfg, &account, req, stamp).await
         }
