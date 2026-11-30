@@ -1,29 +1,16 @@
-# Security Policy — StealthBridge (backend)
+# Security policy
 
 ## Scope
-This repository contains the backend orchestration API, PostgreSQL persistence layer, and Stellar Testnet RPC observer for StealthBridge. It is experimental **Stellar Testnet-only** financial infrastructure software and has not completed an independent third-party cryptographic audit. Real funds, production KYC data, private payment spend notes, zero-knowledge witness secrets, wallet recovery phrases, relayer credentials, and actual fiat banking/custody secrets must never be used.
 
-## Responsible reporting
-Do not disclose critical vulnerabilities, authentication bypasses, or zero-day exploits in public GitHub issues, pull requests, or discussions.
+This repository holds the Axum API, its BFF authentication, the fee relay and database migrations. StealthBridge runs on **Stellar Testnet with test assets only**. The shielded pool it uses is unaudited and has a single-party trusted setup; see the [privacy model](https://github.com/stealthbridge-labs/stealthbridge-contracts/blob/main/PRIVACY-MODEL.md). Never use real funds, mainnet keys, real customer data or production secrets with it.
 
-If the repository's GitHub private vulnerability reporting is enabled, please submit reports directly via **Security → Report a vulnerability**. Otherwise, contact the organization maintainers privately to coordinate confidential evaluation and patching.
+## Reporting a vulnerability
 
-Please include in your report:
-- Impacted endpoint, route handler, or background service (e.g., `/v1/account/*`, `/v1/settlement/*`, ledger observer)
-- Deterministic, non-destructive reproduction steps or script
-- Expected vs. observed security property
-- Assessment of impact (e.g., authorization bypass, replay attack, data leakage, denial of service)
+Do not open a public issue. Use GitHub private vulnerability reporting (**Security → Report a vulnerability**) on this repository, or contact the maintainers privately. Include the affected component, reproduction steps or a test vector, the expected and observed security property, and the impact. Do not include private keys, customer data or exploits against live networks.
 
-Do not include private keys, real customer credentials, or live network exploits.
+## Commitments
 
-## Backend Security Commitments & Architectural Invariants
-- **Non-Custodial Data Boundaries:** The backend never holds, generates, logs, or persists user wallet private keys, mnemonic seed phrases, or unencrypted private payment notes. Customer ciphertext envelopes are stored as opaque encrypted blobs inside authenticated vault records.
-- **BFF Authentication & Anti-Tampering:** All account-scoped endpoints require constant-time HMAC-SHA256 signature verification (`STEALTHBRIDGE_ACCOUNT_BRIDGE_SECRET`) with monotonic millisecond timestamps to prevent request forgery and replay.
-- **SQL Injection Prevention:** All database operations utilize parameterized queries and compile-time checked SQLx queries against PostgreSQL schema, eliminating SQL injection vulnerabilities.
-- **Idempotency & Double-Execution Protection:** Payment instructions and settlement records enforce strict uniqueness constraints and cryptographic digest hashing (`instruction_digest`) to prevent duplicate processing.
-- **Re-org Resilience:** The Stellar Testnet ledger observer enforces bounded block confirmations before updating settlement state to terminal success.
-- **Strict Protocol 30 Address Parsing:** All Stellar addresses are strictly validated via canonical `stellar-strkey` decoding (`G...`, `M...`, `C...`, `W...`) without permissive regex.
-- **Role-Based Access Control (RBAC):** Organization routes strictly enforce organization membership, role privileges (`Owner`, `Admin`, `Member`), and tenant isolation.
-
-## Important
-No guarantee of financial finality or transaction settlement is made until formal verification, independent cryptographic audit, and mainnet governance deployment are complete. All deployments remain strictly restricted to Stellar Testnet (`mainnet_enabled: false`, `fiat_payouts_enabled: false`, `live_fx_enabled: false`).
+- Never hold customer spending or viewing keys, notes, witnesses or proofs.
+- Never edit an applied migration; add a forward migration. Migrations are applied manually by the owner, never on deploy. New code must degrade cleanly until its migration is applied.
+- Never run tests against the production or preview database (they share one store).
+- Mainnet and real-money movement stay off until an audited pool, a multi-party trusted setup, an independent audit and an explicit owner decision.
