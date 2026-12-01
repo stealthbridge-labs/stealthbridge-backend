@@ -1,5 +1,13 @@
-//! Voluntary pending business registration backed by EXISTING Neon tenant tables.
-//! No business approval, compliance verification, fee claims or settlement writes.
+//! Self-service business workspaces (organisations) on Testnet.
+//!
+//! Creating one makes the signed-in account its owner and the organisation
+//! `active` immediately, so the owner can build a team, issue API credentials
+//! and register webhooks. `active` is an operational state, not a legal or
+//! compliance verification: `organization_verified` is always false and no
+//! payment authority follows from it. An operator can still `suspend` an
+//! organisation, which every business route refuses. Organisations created
+//! before this change stay `pending` (and are listed) until an operator
+//! activates them.
 //! A verified Next.js session signs method/path/account/timestamp/request ID/body.
 use crate::{server::AppState, wallet};
 use axum::{
@@ -22,7 +30,8 @@ use uuid::Uuid;
 type AuthMac = Hmac<Sha256>;
 const PATH: &str = "/v1/account/business-onboarding";
 const DOMAIN: &str = "stealthbridge-business-onboarding-v1";
-const MAX_PENDING: i64 = 3;
+/// Organisations one account may own (pending or active) through self-service.
+const MAX_OWNED: i64 = 5;
 const MAX_RESULTS: i64 = 10;
 
 #[derive(Deserialize)]
@@ -43,7 +52,8 @@ impl ApplicationInput {
 struct PendingBusiness {
     id: Uuid,
     display_name: String,
-    status: &'static str,
+    /// `active` (created since Testnet self-service) or `pending` (legacy).
+    status: String,
     role: &'static str,
 }
 #[derive(Serialize)]
@@ -123,10 +133,10 @@ async fn list_pending(
     account: &str,
 ) -> Result<(Vec<PendingBusiness>, bool), sqlx::Error> {
     let rows = sqlx::query(
-        r#"SELECT o.id,o.display_name FROM organizations o
+        r#"SELECT o.id,o.display_name,o.status FROM organizations o
    JOIN organization_members m ON m.organization_id=o.id
    WHERE m.subject=$1 AND m.role='owner' AND m.revoked_at IS NULL
-     AND o.status='pending'
+     AND o.status IN ('pending','active')
    ORDER BY o.created_at DESC,o.id DESC LIMIT 11"#,
     )
     .bind(account)
@@ -138,7 +148,7 @@ async fn list_pending(
         applications.push(PendingBusiness {
             id: row.try_get("id")?,
             display_name: row.try_get("display_name")?,
-            status: "pending",
+            status: row.try_get("status")?,
             role: "owner",
         });
     }
@@ -187,8 +197,8 @@ async fn create_pending(
     display_name: &str,
 ) -> Result<PendingBusiness, CreateError> {
     let mut transaction = pool.begin().await?;
-    // Serializes applications from the SAME wallet, including concurrent
-    // Vercel functions, so the 3-pending cap cannot be raced.
+    // Serializes creations from the SAME wallet, including concurrent
+    // Vercel functions, so the ownership cap cannot be raced.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,731))")
         .bind(account)
         .execute(&mut *transaction)
@@ -197,7 +207,7 @@ async fn create_pending(
         r#"SELECT COUNT(*) FROM organizations o
    JOIN organization_members m ON m.organization_id=o.id
    WHERE m.subject=$1 AND m.role='owner' AND m.revoked_at IS NULL
-    AND o.status='pending'"#,
+    AND o.status IN ('pending','active')"#,
     )
     .bind(account)
     .fetch_one(&mut *transaction)
@@ -211,10 +221,10 @@ async fn create_pending(
     {
         return Err(CreateError::Replay);
     }
-    if number >= MAX_PENDING {
+    if number >= MAX_OWNED {
         return Err(CreateError::Limit);
     }
-    sqlx::query("INSERT INTO organizations(id,display_name,status) VALUES($1,$2,'pending')")
+    sqlx::query("INSERT INTO organizations(id,display_name,status) VALUES($1,$2,'active')")
         .bind(id)
         .bind(display_name)
         .execute(&mut *transaction)
@@ -230,7 +240,7 @@ async fn create_pending(
     Ok(PendingBusiness {
         id,
         display_name: display_name.to_string(),
-        status: "pending",
+        status: "active".into(),
         role: "owner",
     })
 }
@@ -337,14 +347,24 @@ mod tests {
         assert!(verify_request(&headers, None, "POST", &nonce, &digest, now).is_none());
     }
     #[tokio::test]
-    async fn pending_registration_is_persisted_replay_safe_and_never_activates_payments() {
+    async fn self_service_organisations_are_active_capped_replay_safe_and_unverified() {
         let url = std::env::var("DATABASE_URL").expect("CI PostgreSQL");
         let pool = PgPool::connect(&url).await.expect("CI db");
         sqlx::migrate!("./migrations")
             .run(&pool)
             .await
             .expect("schema");
-        let account = "GC3YRVLB7IN7SNUYVWFUC6OD3QWJXCUZ4HOBNIPVGY7BZDVOYMDNX5TN";
+        // A fresh account: the ownership cap counts every active organisation
+        // the account owns, and other tests run concurrently.
+        let fresh = stellar_strkey::ed25519::PublicKey(
+            *Uuid::new_v4()
+                .as_bytes()
+                .repeat(2)
+                .first_chunk::<32>()
+                .unwrap(),
+        )
+        .to_string();
+        let account = fresh.as_str();
         let orgs = sqlx::query_scalar::<_, Uuid>(
             "SELECT o.id FROM organizations o JOIN organization_members m ON m.organization_id=o.id
      WHERE m.subject=$1 AND o.display_name LIKE 'CI ONLY PENDING ONBOARDING %'",
@@ -354,13 +374,13 @@ mod tests {
         .await
         .unwrap();
         assert!(orgs.is_empty(), "CI fixtures must be clean at test start");
-        let ids: Vec<Uuid> = (0..3).map(|_| Uuid::new_v4()).collect();
+        let ids: Vec<Uuid> = (0..MAX_OWNED).map(|_| Uuid::new_v4()).collect();
         for (i, id) in ids.iter().enumerate() {
             let business = format!("CI ONLY PENDING ONBOARDING {i}");
             let entry = create_pending(&pool, account, *id, &business)
                 .await
                 .expect("pending");
-            assert_eq!(entry.status, "pending");
+            assert_eq!(entry.status, "active");
             assert_eq!(entry.role, "owner");
         }
         assert!(matches!(
@@ -372,7 +392,7 @@ mod tests {
             Err(CreateError::Limit)
         ));
         let (pending, more) = list_pending(&pool, account).await.unwrap();
-        assert!(pending.iter().filter(|row| ids.contains(&row.id)).count() == 3);
+        assert!(pending.iter().filter(|row| ids.contains(&row.id)).count() == ids.len());
         assert!(!more);
         for id in ids {
             let status: String = sqlx::query_scalar("SELECT status FROM organizations WHERE id=$1")
@@ -380,7 +400,7 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-            assert_eq!(status, "pending");
+            assert_eq!(status, "active");
             sqlx::query("DELETE FROM organization_members WHERE organization_id=$1")
                 .bind(id)
                 .execute(&pool)
@@ -446,11 +466,13 @@ impl From<sqlx::Error> for ChangeError {
         Self::Database(error)
     }
 }
-async fn lock_pending_owner(
+/// Locks an organisation the caller owns, returning its name and status.
+/// Suspended organisations are invisible here (operator decision).
+async fn lock_owned(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     account: &str,
     organization: Uuid,
-) -> Result<String, ChangeError> {
+) -> Result<(String, String), ChangeError> {
     let row = sqlx::query(
         "SELECT o.display_name,o.status FROM organizations o \
    JOIN organization_members m ON m.organization_id=o.id \
@@ -463,11 +485,11 @@ async fn lock_pending_owner(
     .await?
     .ok_or(ChangeError::NotFound)?;
     let status: String = row.try_get("status")?;
-    if status != "pending" {
+    if status != "pending" && status != "active" {
         return Err(ChangeError::NotFound);
     }
     let name: String = row.try_get("display_name")?;
-    Ok(name)
+    Ok((name, status))
 }
 async fn amend_pending(
     pool: &PgPool,
@@ -481,24 +503,23 @@ async fn amend_pending(
         .bind(account)
         .execute(&mut *tx)
         .await?;
-    let current = lock_pending_owner(&mut tx, account, organization).await?;
+    let (current, status) = lock_owned(&mut tx, account, organization).await?;
     if current != expected {
         return Err(ChangeError::Conflict);
     }
     if current == name {
         return Err(ChangeError::Conflict);
     }
-    let members: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM organization_members WHERE organization_id=$1")
-            .bind(organization)
-            .fetch_one(&mut *tx)
-            .await?;
-    if members != 1 {
-        return Err(ChangeError::Conflict);
-    }
-    let changed=sqlx::query(
-  "UPDATE organizations SET display_name=$1 WHERE id=$2 AND status='pending' AND display_name=$3"
- ).bind(name).bind(organization).bind(expected).execute(&mut *tx).await?;
+    // Any owner may rename; the expected name guards against lost updates.
+    let changed = sqlx::query(
+        "UPDATE organizations SET display_name=$1 WHERE id=$2 AND status=$3 AND display_name=$4",
+    )
+    .bind(name)
+    .bind(organization)
+    .bind(&status)
+    .bind(expected)
+    .execute(&mut *tx)
+    .await?;
     if changed.rows_affected() != 1 {
         return Err(ChangeError::Conflict);
     }
@@ -506,7 +527,7 @@ async fn amend_pending(
     Ok(PendingBusiness {
         id: organization,
         display_name: name.to_string(),
-        status: "pending",
+        status,
         role: "owner",
     })
 }
@@ -521,11 +542,12 @@ async fn withdraw_pending(
         .bind(account)
         .execute(&mut *tx)
         .await?;
-    let current = lock_pending_owner(&mut tx, account, organization).await?;
+    let (current, _) = lock_owned(&mut tx, account, organization).await?;
     if current != confirmation {
         return Err(ChangeError::Conflict);
     }
-    // Only an untouched single-owner application may be withdrawn.
+    // Only a single-member organisation may be deleted: a team must remove
+    // its other members first.
     let members: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM organization_members WHERE organization_id=$1")
             .bind(organization)
@@ -534,8 +556,18 @@ async fn withdraw_pending(
     if members != 1 {
         return Err(ChangeError::Conflict);
     }
-    // Other foreign keys (review, login challenge, future tables) are RESTRICT,
-    // so the DB transaction rolls back rather than losing linked evidence.
+    // Developer settings carry no foreign key; remove them with the
+    // organisation so no credential or endpoint outlives it. Other foreign
+    // keys (invitations, login challenges, team events) are RESTRICT, so the
+    // transaction rolls back rather than losing linked evidence.
+    sqlx::query("DELETE FROM business_api_credentials WHERE organization_id=$1")
+        .bind(organization)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM business_webhooks WHERE organization_id=$1")
+        .bind(organization)
+        .execute(&mut *tx)
+        .await?;
     let removed = sqlx::query(
         "DELETE FROM organization_members WHERE organization_id=$1 AND subject=$2 \
    AND role='owner' AND revoked_at IS NULL",
@@ -547,17 +579,18 @@ async fn withdraw_pending(
     if removed.rows_affected() != 1 {
         return Err(ChangeError::Conflict);
     }
-    let removed = sqlx::query("DELETE FROM organizations WHERE id=$1 AND status='pending'")
-        .bind(organization)
-        .execute(&mut *tx)
-        .await?;
+    let removed =
+        sqlx::query("DELETE FROM organizations WHERE id=$1 AND status IN ('pending','active')")
+            .bind(organization)
+            .execute(&mut *tx)
+            .await?;
     if removed.rows_affected() != 1 {
         return Err(ChangeError::Conflict);
     }
     tx.commit().await?;
     Ok(())
 }
-/// Correct a pending, unreviewed business name. A stale expected name fails
+/// Rename an organisation the caller owns. A stale expected name fails
 /// rather than overwriting a more recent change.
 pub async fn amend_business_application(
     State(state): State<Arc<AppState>>,
@@ -637,8 +670,8 @@ pub async fn amend_business_application(
         _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
-/// Irreversibly withdraw only an untouched pending application. This is NOT
-/// available for approved, suspended, or reviewed organizations.
+/// Irreversibly delete a single-member organisation the caller owns, with its
+/// API credentials and webhooks. Not available for suspended organisations.
 pub async fn withdraw_business_application(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -782,7 +815,7 @@ mod pending_management_tests {
         }
     }
     #[tokio::test]
-    async fn only_unused_pending_owner_applications_can_be_corrected_or_withdrawn() {
+    async fn owners_rename_and_delete_single_member_organisations_but_not_suspended_ones() {
         let url = std::env::var("DATABASE_URL").expect("isolated CI PostgreSQL");
         let pool = PgPool::connect(&url).await.expect("CI db");
         sqlx::migrate!("./migrations")
@@ -793,8 +826,8 @@ mod pending_management_tests {
         assert!(wallet::decode_account_address(OWNER).is_some());
         let first = create_pending(&pool, OWNER, id, "CI ONLY CORRECTION START")
             .await
-            .expect("create pending application");
-        assert_eq!(first.status, "pending");
+            .expect("create organisation");
+        assert_eq!(first.status, "active");
 
         assert!(matches!(
             amend_pending(
@@ -856,11 +889,11 @@ mod pending_management_tests {
             .execute(&pool)
             .await
             .expect("revoke fixture row");
-        sqlx::query("UPDATE organizations SET status='active' WHERE id=$1")
+        sqlx::query("UPDATE organizations SET status='suspended' WHERE id=$1")
             .bind(id)
             .execute(&pool)
             .await
-            .expect("activate only in isolated test");
+            .expect("suspend only in isolated test");
         assert!(matches!(
             amend_pending(
                 &pool,
@@ -876,14 +909,34 @@ mod pending_management_tests {
             withdraw_pending(&pool, OWNER, id, "CI ONLY CORRECTION FIXED").await,
             Err(ChangeError::NotFound)
         ));
-        sqlx::query("UPDATE organizations SET status='pending' WHERE id=$1")
+        sqlx::query("UPDATE organizations SET status='active' WHERE id=$1")
             .bind(id)
             .execute(&pool)
             .await
-            .expect("return fixture to pending");
+            .expect("lift the suspension");
+        // Developer settings are deleted with the organisation.
+        sqlx::query(
+            "INSERT INTO business_api_credentials(organization_id,id,label,scopes,key_prefix,secret_sha256,created_by,created_at_unix)
+             VALUES($1,$2,'CI key','read','sb_test_abcdefgh',$3,$4,1)",
+        )
+        .bind(id)
+        .bind(Uuid::new_v4())
+        .bind("a".repeat(64))
+        .bind(OWNER)
+        .execute(&pool)
+        .await
+        .expect("credential fixture");
         withdraw_pending(&pool, OWNER, id, "CI ONLY CORRECTION FIXED")
             .await
-            .expect("owner can withdraw unused, single-member application");
+            .expect("owner can delete a single-member organisation");
+        let left: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM business_api_credentials WHERE organization_id=$1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(left, 0);
         assert!(matches!(
             withdraw_pending(&pool, OWNER, id, "CI ONLY CORRECTION FIXED").await,
             Err(ChangeError::NotFound)
