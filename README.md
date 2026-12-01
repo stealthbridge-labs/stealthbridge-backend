@@ -1,41 +1,275 @@
-<div align="center"><img src="assets/stealthbridge-logo.svg" alt="StealthBridge" width="560" /></div>
+<div align="center">
+
+<img src="assets/stealthbridge-logo.svg" alt="StealthBridge" width="520" />
 
 # StealthBridge backend
 
-StealthBridge is open-source financial infrastructure on Stellar for private cross-border stablecoin payments. People and businesses send USDC and EURC without exposing who paid whom or how much on the public ledger, using zero-knowledge proofs and passkey smart accounts.
+**The server side of private cross-border stablecoin payments on Stellar: accounts, organisations, recipient checks and a narrowly scoped fee relay. It never sees keys, notes or proofs.**
 
-This Rust (Axum, SQLx) service holds what must live on a server: accounts and profiles, organisations, roles and invitations, saved recipients, recipient and transaction checks against Stellar RPC, a narrowly scoped fee relay for passkey accounts, and (Phase 1) a note and event indexer over public chain data.
+[Live API](https://stealthbridge-backend.vercel.app/v1) · [OpenAPI](api/openapi.yaml) · [Architecture](ARCHITECTURE.md) · [Privacy model](PRIVACY-MODEL.md) · [Roadmap](ROADMAP.md)
 
-It never signs for customers and never receives spending or viewing keys, notes, witnesses or proofs. Private payments are proven and submitted on the customer's device.
+![Rust](https://img.shields.io/badge/Rust-Axum%200.8%20·%20SQLx%200.8-0f1c24)
+![Network: Stellar Testnet](https://img.shields.io/badge/network-Stellar%20Testnet-0d7867)
+![License: MIT](https://img.shields.io/badge/license-MIT-0f1c24)
 
-Status: **Stellar Testnet only, test assets.** See the [privacy model](https://github.com/stealthbridge-labs/stealthbridge-contracts/blob/main/PRIVACY-MODEL.md).
+</div>
 
-## Run
+---
+
+## Contents
+
+- [What this is](#what-this-is)
+- [What it never does](#what-it-never-does)
+- [Status](#status)
+- [Try the live API](#try-the-live-api)
+- [Routes](#routes)
+- [Signed account requests](#signed-account-requests)
+- [The fee relay](#the-fee-relay)
+- [Readiness](#readiness)
+- [Database and migrations](#database-and-migrations)
+- [Getting started](#getting-started)
+- [Configuration](#configuration)
+- [Project layout](#project-layout)
+- [Tests and checks](#tests-and-checks)
+- [Deployment](#deployment)
+- [Roadmap](#roadmap)
+- [Contributing, security, license](#contributing-security-license)
+
+---
+
+## What this is
+
+StealthBridge is open-source financial infrastructure on Stellar for private cross-border stablecoin payments. Individuals and businesses send USDC and EURC without exposing who paid whom or how much on the public ledger, using zero-knowledge proofs and passkey smart accounts.
+
+Private payments are proven and submitted on the customer's device through the [SDK](https://github.com/stealthbridge-labs/stealthbridge-sdk). This Rust service (Axum, SQLx, PostgreSQL) holds only what must live on a server:
+
+- **Identity and profiles:** the signed-in Stellar address and its preferences.
+- **Organisations:** businesses, members, roles (owner, admin, operator, approver, viewer) and invitations, with tenant isolation.
+- **Saved recipients:** a label and a Stellar address per contact.
+- **Public chain reads:** does a recipient account or contract exist; what is a transaction's status on Stellar RPC; how fresh is the ledger.
+- **A scoped fee relay** for OpenZeppelin passkey accounts (Phase 1b).
+- **Fintech integration:** hashed API credentials and webhook endpoints per organisation (Phase 3).
+- **Next (Phase 1):** an archive of public shielded-pool events, so devices can find their notes after Stellar RPC's ~7-day event window.
+
+## What it never does
+
+- Never signs a customer's transaction.
+- Never receives spending or viewing keys, notes, witnesses, proofs, or the decrypted recipient or amount of a private payment.
+- Never moves money, holds custody or has admin rights over any contract.
+- Never connects to Stellar mainnet: it refuses any network passphrase except Testnet (and an explicitly enabled local network for tests).
+
+## Status
+
+| Area | Status |
+| --- | --- |
+| Health, readiness, per-feature readiness, Testnet ledger, transaction status, recipient checks | **Live** |
+| Profiles, organisations, team, invitations, business registration, saved recipients | **Live** (some behind flags; tables need migrations applied) |
+| Fee relay for OpenZeppelin passkey accounts, allowing the four pinned Testnet pools | **Deployed**, used from Phase 1b |
+| `private_payments` | **`"testnet"`**: the Personal shielded-pool rail may run on Testnet; mainnet is refused |
+| Event archive (indexer) | Phase 1, needs a persistent host |
+| Maker-checker approvals over private sends | Phase 2 |
+
+Production right now: `/ready` reports **`database: "schema-behind"`** (HTTP 503) because migrations in this repository have not yet been applied to the production database. That is deliberate and true; see [Readiness](#readiness).
+
+## Try the live API
 
 ```bash
-export DATABASE_URL=postgres://…          # local or throwaway Postgres
-export STELLAR_RPC_URL=https://soroban-testnet.stellar.org
-cargo run --bin api-server
-cargo run --bin migrate -- --apply        # applies migrations; never on deploy
+B=https://stealthbridge-backend.vercel.app
+curl -s $B/v1                          # directory of public routes
+curl -s $B/v1/diagnostics/features     # {"features":{"account_beneficiaries":…,"relay":…,"private_payments":"testnet"},…}
+curl -s $B/v1/network                  # latest Testnet ledger: sequence, hash, close time, protocol
+curl -s $B/ready                       # stellar_rpc, database, payments:"disabled"
+curl -s $B/v1/wallet/classic-recipient/GAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7JZX
+curl -s $B/v1/transactions/<64-hex-hash>
 ```
 
-| Variable | Purpose |
-| --- | --- |
-| `STELLAR_RPC_URL` | Testnet RPC (the service refuses any other network passphrase) |
-| `DATABASE_URL` | PostgreSQL; remote connections require TLS |
-| `STEALTHBRIDGE_ACCOUNT_BRIDGE_SECRET` | Shared secret for BFF-signed account requests (≥ 32 bytes) |
-| `STEALTHBRIDGE_RELAYER_SECRET` | Fee-payer key for the scoped relay (optional) |
-| `STEALTHBRIDGE_ACCOUNT_BENEFICIARIES_ENABLED`, `STEALTHBRIDGE_TEAM_INVITES_ENABLED` | Feature flags |
-| `STEALTHBRIDGE_METRICS_TOKEN`, `STEALTHBRIDGE_RPC_READS_PER_MINUTE` | Operations |
+Open `/` in a browser for a short landing page; API clients get JSON.
 
-## Check
+## Routes
+
+### Public, read-only
+
+Documented in [`api/openapi.yaml`](api/openapi.yaml) (mirrored by the SDK). Every route is `GET`, uncached, and rate-limited per client for RPC-backed reads (60 per minute by default, at most 120; at most 16 RPC calls in flight).
+
+| Route | Answers |
+| --- | --- |
+| `GET /health` | The process is up |
+| `GET /ready` | RPC fresh (ledger ≤ 180 s old) and database schema current. `payments` is always `"disabled"`: the server executes no payments |
+| `GET /v1/diagnostics` | Dependency diagnostics without secrets or SQL errors |
+| `GET /v1/diagnostics/features` | Which features this deployment can actually run, from schema and configuration evidence |
+| `GET /v1/network` | Latest Testnet ledger, from RPC |
+| `GET /v1/wallet/classic-recipient/{address}` | Does a `G…` or `M…` account exist on Testnet (never ownership or asset acceptance) |
+| `GET /v1/wallet/recipient/{address}` | Is a `C…` or `W…` contract instance live (never a smart-wallet or authority claim) |
+| `GET /v1/transactions/{hash}` | Transaction status, ledger and close time from RPC: the only source for "confirmed" |
+| `GET /internal/metrics` | Prometheus metrics, `Authorization: Bearer <STEALTHBRIDGE_METRICS_TOKEN>` |
+
+### Account (called by the frontend BFF, signed per request)
+
+| Route | Methods | Purpose |
+| --- | --- | --- |
+| `/v1/account/profile` | GET, PATCH | Display name, use, country of residence |
+| `/v1/account/directory` | GET | Organisations the account belongs to, with role |
+| `/v1/account/business-onboarding` | GET, POST, PATCH, DELETE | Register a business, correct its name, withdraw an untouched application |
+| `/v1/account/team-invites` | GET, POST | Invitations for this account; accept or decline |
+| `/v1/account/organizations/{id}/team` | GET | Members and pending invitations (owners and admins) |
+| `/v1/account/beneficiaries` | GET, PUT, DELETE | Saved recipients (flag-gated) |
+| `/v1/business/webhooks` | GET, PUT, DELETE | Organisation webhook endpoints (HTTPS, no private hosts) |
+| `/v1/business/api-credentials` | GET, POST, DELETE | Issue and revoke API credentials; only a SHA-256 hash is stored |
+| `/v1/account/smart-accounts/oz/relay` | POST | Fee relay for OpenZeppelin passkey accounts |
+
+Errors use one envelope: `{"error":{"code":"…","message":"…"},"trace_id":"…"}` with stable codes (`INVALID_REQUEST`, `UNAUTHORIZED`, `NOT_FOUND`, `RATE_LIMITED`, `DEPENDENCY_UNAVAILABLE`, …). New codes are appended, never renumbered.
+
+## Signed account requests
+
+The browser never calls account routes directly. The frontend BFF checks the session cookie and the request origin, then signs each call with a secret shared with this service (`STEALTHBRIDGE_ACCOUNT_BRIDGE_SECRET`, at least 32 bytes):
+
+```text
+HMAC-SHA256(secret,
+  "<domain>\n<METHOD>\n<path>\n<account>\n<issued-at>\n<nonce>\n<sha256(body)>\n")
+
+x-stealthbridge-account:   G… address of the signed-in user
+x-stealthbridge-issued-at: unix seconds, accepted for 30 s
+x-stealthbridge-nonce:     UUID, single use (writes only)
+x-stealthbridge-signature: hex HMAC
+```
+
+Each route has its own domain string (for example `stealthbridge-customer-profile-v1`), so a signature for one route can't be replayed on another. Nonces are stored and refused on reuse. See `src/account_auth.rs`.
+
+## The fee relay
+
+`POST /v1/account/smart-accounts/oz/relay` lets a passkey account act without holding XLM. It pays the network fee, and only for:
+
+- deploying an OpenZeppelin `stellar-accounts` v0.8.0 account from the pinned WASM through the shared deployer; and
+- `transact` on one of the **four pool contracts pinned in the privacy lock**, with exactly the authorisation tree the pool requires: one nested SAC `transfer` from the wallet to the pool for a deposit, none otherwise.
+
+It refuses everything else, including:
+
+- any other contract or function;
+- an unknown pool (`POOL_NOT_ALLOWED`);
+- a customer wallet as the sender of an in-pool transfer or withdrawal (`POOL_SENDER_LINKABLE`), because that would publicly link every private operation to one identity;
+- any network except Testnet.
+
+The customer's passkey signs the authorisation entries; the relayer only signs the envelope as fee payer. A database advisory lock serialises the relayer's sequence numbers. Fees are capped at 2 XLM per transaction.
+
+## Readiness
+
+`/ready` is `ready` only when the Stellar RPC ledger is fresh **and** the database has every migration in this repository applied, plus the core tables the code needs.
+
+The required set is the migrations compiled into the binary (`sqlx::migrate!`), not a hand-written list. Before this, readiness checked 12 of 22 migrations and reported production as current with ten missing.
+
+| `database` | Meaning |
+| --- | --- |
+| `connected` | Reachable, schema current |
+| `schema-behind` | Reachable, at least one migration not applied (degraded, HTTP 503) |
+| `unavailable` | Not reachable or didn't answer within 2 s |
+| `not-configured` | No `DATABASE_URL` |
+
+## Database and migrations
+
+PostgreSQL 16 (Neon in production). Remote connections must use TLS; plaintext is accepted only for `localhost`.
+
+- Migrations live in [`migrations/`](migrations) and are applied **only** by `cargo run --bin migrate -- --apply`, run by the owner. Deploys never apply migrations.
+- Applied migrations are never edited; every change is a forward migration. `scripts/validate_migrations.py` enforces this: new migrations must be additive unless explicitly reviewed.
+- Migration `202612020001` is the one reviewed destructive migration. It drops the tables of features removed in the confidential-payments reset (corridors, settlement, observer, custom smart accounts, drafts and others) with `DROP TABLE IF EXISTS`.
+- Kept tables: organisations, members, invitations, login challenges, customer profiles, beneficiaries, business webhooks and API credentials, and the relay's single-use nonce table.
+- Code that needs a table degrades cleanly until its migration is applied: the feature reports `schema-missing` or is switched off by its flag.
+
+## Getting started
+
+Prerequisites: Rust stable, Docker or Podman, optionally the [Stellar CLI](https://github.com/stellar/stellar-cli) 30.0.1.
 
 ```bash
+git clone https://github.com/stealthbridge-labs/stealthbridge-backend
+cd stealthbridge-backend
+
+docker run -d --rm --name sb-pg -e POSTGRES_USER=sb -e POSTGRES_PASSWORD=dev -e POSTGRES_DB=sb \
+  -p 55432:5432 docker.io/library/postgres:16
+export DATABASE_URL=postgres://sb:dev@localhost:55432/sb
+export STELLAR_RPC_URL=https://soroban-testnet.stellar.org
+export STEALTHBRIDGE_ACCOUNT_BRIDGE_SECRET=$(openssl rand -hex 32)
+
+cargo run --bin migrate -- --apply     # local database only
+cargo run --bin api-server             # http://127.0.0.1:8080
+curl -s localhost:8080/ready
+```
+
+Point the [frontend](https://github.com/stealthbridge-labs/stealthbridge-frontend) at it with `STEALTHBRIDGE_API_URL=http://127.0.0.1:8080` and the same bridge secret.
+
+## Configuration
+
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `STELLAR_RPC_URL` | yes | Stellar RPC; the service checks it reports the Testnet passphrase |
+| `DATABASE_URL` | for account features | PostgreSQL, TLS for remote hosts |
+| `STEALTHBRIDGE_ACCOUNT_BRIDGE_SECRET` | for account routes | HMAC secret shared with the BFF (≥ 32 bytes) |
+| `STEALTHBRIDGE_RELAYER_SECRET` | no | Fee-payer key for the relay; never returned or logged |
+| `STEALTHBRIDGE_ACCOUNT_BENEFICIARIES_ENABLED` | no | Saved recipients |
+| `STEALTHBRIDGE_TEAM_INVITES_ENABLED` | no | Team invitations |
+| `STEALTHBRIDGE_METRICS_TOKEN` | no | Bearer token for `/internal/metrics` |
+| `STEALTHBRIDGE_RPC_READS_PER_MINUTE` | no | Per-client RPC read limit (default 60, max 120) |
+| `STEALTHBRIDGE_ALLOW_LOCAL_NETWORK` | tests only | Lets the relay accept the standalone local network |
+| `HOST`, `PORT` | no | Bind address for `api-server` (default `127.0.0.1:8080`) |
+
+## Project layout
+
+```text
+src/
+  server.rs              router, readiness, diagnostics, RPC client and rate limiting, recipient and transaction reads
+  account_auth.rs        BFF request signature verification
+  account_profile.rs, account_directory.rs, account_beneficiaries.rs
+  business_onboarding.rs, organization_team.rs, team_invites.rs, account_operations.rs (webhooks, API credentials)
+  authz.rs, org_auth.rs  roles, permissions, membership checks, organisation login challenges
+  feature_readiness.rs   /v1/diagnostics/features
+  oz_relay.rs, relayer.rs   scoped fee relay
+  transaction.rs, wallet.rs, b64.rs   RPC transaction projection, StrKey parsing, strict base64
+  bin/migrate.rs         the only way migrations are applied
+api/
+  axum.rs                Vercel serverless entry point
+  openapi.yaml           public read-only API
+migrations/              SQLx migrations
+scripts/                 migration and OpenAPI guards, runtime probes
+tests/                   integration tests against an isolated Postgres
+```
+
+## Tests and checks
+
+```bash
+export DATABASE_URL=postgres://…   # a throwaway database: tests run migrations and write rows
 cargo fmt --all -- --check
 cargo clippy --all-targets --locked -- -D warnings
-DATABASE_URL=postgres://… cargo test --all-targets --locked   # throwaway database only
-python3 scripts/validate_migrations.py && python3 scripts/verify_readonly_openapi.py
+cargo test --all-targets --locked
+python3 scripts/validate_migrations.py
+python3 scripts/verify_readonly_openapi.py
 for t in scripts/test_*.py; do python3 -m unittest $t; done
 ```
 
-[Architecture](ARCHITECTURE.md) · [Privacy model](PRIVACY-MODEL.md) · [Roadmap](ROADMAP.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · MIT [license](LICENSE)
+94 Rust tests, including:
+- signature binding to account, method, path, body, time and nonce;
+- relay allow and refuse cases, including mainnet;
+- tenant isolation and membership authorisation;
+- readiness requiring every migration;
+- recipient and transaction projections;
+- Protocol 30 address vectors (G, M, C, W).
+
+Never point tests at the production or preview database: they share one store.
+
+## Deployment
+
+Pushes to `main` deploy to Vercel as one serverless function (`vercel.json` rewrites every path to `api/axum`). The process is stateless; nothing runs in the background there. The Phase 1 event archive therefore needs a persistent host, chosen by the owner.
+
+## Roadmap
+
+See [ROADMAP.md](ROADMAP.md):
+- **Phase 1:** event archive beyond the RPC window; recipients for shielded addresses.
+- **Phase 1b:** relay for passkey onboarding.
+- **Phase 2:** maker-checker approvals over private sends, auditor disclosure.
+- **Phase 3:** fintech API credentials and webhooks.
+
+## Contributing, security, license
+
+- [CONTRIBUTING.md](CONTRIBUTING.md): checks and rules.
+- [SECURITY.md](SECURITY.md): report vulnerabilities privately through GitHub security advisories.
+- [Code of Conduct](CODE_OF_CONDUCT.md).
+- MIT [license](LICENSE).
+
+Related: [Frontend](https://github.com/stealthbridge-labs/stealthbridge-frontend) · [SDK](https://github.com/stealthbridge-labs/stealthbridge-sdk) · [Contracts](https://github.com/stealthbridge-labs/stealthbridge-contracts) · [Organisation](https://github.com/stealthbridge-labs)
