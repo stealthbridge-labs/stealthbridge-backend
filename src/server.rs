@@ -202,7 +202,6 @@ pub struct AppState {
     rpc_rate_limit: Arc<Mutex<PublicReadLimiter>>,
     metrics_token: Option<String>,
     pub(crate) account_bridge_secret: Option<Arc<Vec<u8>>>,
-    pub(crate) team_invites_enabled: bool,
     metrics: Arc<ReadinessMetrics>,
 }
 
@@ -288,10 +287,6 @@ impl AppState {
             rpc_rate_limit: Arc::new(Mutex::new(PublicReadLimiter::new(configured_read_limit()?))),
             metrics_token,
             account_bridge_secret: account_bridge_secret.map(|s| Arc::new(s.into_bytes())),
-            team_invites_enabled: env::var("STEALTHBRIDGE_TEAM_INVITES_ENABLED")
-                .ok()
-                .as_deref()
-                == Some("true"),
             metrics: Arc::new(ReadinessMetrics::default()),
         })
     }
@@ -308,7 +303,6 @@ impl AppState {
             ))),
             metrics_token: None,
             account_bridge_secret: None,
-            team_invites_enabled: false,
             metrics: Arc::new(ReadinessMetrics::default()),
         }
     }

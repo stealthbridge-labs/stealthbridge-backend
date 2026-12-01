@@ -255,10 +255,9 @@ pub async fn get_organization_team(
     .await
     {
         Ok(Ok(mut team)) => {
-            // A viewer-only invitation is possible after both activation and
-            // the reviewed SQLx release flag; this is not payment authority.
-            team.invitation_issuance_enabled = state.team_invites_enabled
-                && team.organization.status == "active"
+            // Owners/admins of an active organization may invite viewers.
+            // This is not payment authority.
+            team.invitation_issuance_enabled = team.organization.status == "active"
                 && matches!(team.organization.your_role.as_str(), "owner" | "admin");
             (
                 [

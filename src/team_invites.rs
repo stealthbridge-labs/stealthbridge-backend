@@ -1,4 +1,4 @@
-//! Opt-in Testnet viewer invitations. Feature gated until protected SQLx release.
+//! Opt-in Testnet viewer invitations (always on; schema 202610270001).
 //! No business KYC, payment privilege, wallet transaction or email collection.
 use crate::{server::AppState, wallet};
 use axum::{
@@ -468,9 +468,6 @@ pub async fn get_invites(
     RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> Response {
-    if !state.team_invites_enabled {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
     let organization = match parse_scope(query.as_deref()) {
         Ok(value) => value,
         Err(error) => return error_response(error),
@@ -500,9 +497,6 @@ pub async fn post_invites(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !state.team_invites_enabled {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
     if body.is_empty() || body.len() > 400 {
         return StatusCode::BAD_REQUEST.into_response();
     }

@@ -203,8 +203,7 @@ Point the [frontend](https://github.com/stealthbridge-labs/stealthbridge-fronten
 | `DATABASE_URL` | for account features | PostgreSQL, TLS for remote hosts |
 | `STEALTHBRIDGE_ACCOUNT_BRIDGE_SECRET` | for account routes | HMAC secret shared with the BFF (≥ 32 bytes) |
 | `STEALTHBRIDGE_RELAYER_SECRET` | no | Fee-payer key for the relay; never returned or logged |
-| `STEALTHBRIDGE_ACCOUNT_BENEFICIARIES_ENABLED` | no | Saved recipients |
-| `STEALTHBRIDGE_TEAM_INVITES_ENABLED` | no | Team invitations |
+| `STEALTHBRIDGE_ACCOUNT_BENEFICIARIES_ENABLED` | no | Saved recipients (public addresses; stays off until recipients are shielded addresses) |
 | `STEALTHBRIDGE_METRICS_TOKEN` | no | Bearer token for `/internal/metrics` |
 | `STEALTHBRIDGE_RPC_READS_PER_MINUTE` | no | Per-client RPC read limit (default 60, max 120) |
 | `STEALTHBRIDGE_ALLOW_LOCAL_NETWORK` | tests only | Lets the relay accept the standalone local network |
