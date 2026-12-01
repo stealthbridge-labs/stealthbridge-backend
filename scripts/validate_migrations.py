@@ -25,6 +25,7 @@ KEPT_TABLES = (
     "business_webhooks", "business_webhook_receipts",
     "business_api_credentials", "business_api_credential_receipts",
     "account_smart_account_payment_receipts",
+    "organization_member_events", "organization_invite_links", "business_webhook_deliveries",
 )
 REVIEWED_DROPS = {
     202612020001: (

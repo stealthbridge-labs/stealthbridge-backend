@@ -1085,7 +1085,9 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/v1/account/organizations/{id}/team",
-            get(crate::organization_team::get_organization_team),
+            get(crate::organization_team::get_organization_team)
+                .post(crate::organization_team::post_organization_team)
+                .layer(axum::extract::DefaultBodyLimit::max(512)),
         )
         .route(
             "/v1/account/team-invites",

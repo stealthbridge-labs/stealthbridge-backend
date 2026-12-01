@@ -1,15 +1,17 @@
-//! Private, read-only organization roster. Pending owners see only themselves.
-//! Active organization owners/admins may inspect a bounded, paginated team.
-//! This is not operator KYC, an invitation service, or payment authorization.
+//! Organisation team: GET the roster, POST role changes and removals.
+//! Pending owners see only themselves. Owners/admins of an active
+//! organisation see the bounded, paginated team and manage it.
+//! This is not operator KYC or payment authorization.
 use crate::{server::AppState, wallet};
 use axum::{
+    body::Bytes,
     extract::{Path, RawQuery, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
 use hmac::{Hmac, Mac};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use sqlx::{PgPool, Row};
 use std::{
@@ -282,6 +284,231 @@ pub async fn get_organization_team(
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
         _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+// ---------- Team changes: POST /v1/account/organizations/{id}/team ----------
+
+/// A role change or removal. Signed like every account write
+/// (`account_auth`, domain `stealthbridge-organization-team-v1`); the nonce
+/// becomes the audit event id, so a replay cannot apply twice.
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum TeamChange {
+    ChangeRole {
+        account_address: String,
+        role: String,
+    },
+    Remove {
+        account_address: String,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ChangeError {
+    /// Organisation missing, suspended, or the caller is not an active member.
+    NotFound,
+    /// The caller's role may not make this change.
+    Forbidden,
+    /// Unknown member, unchanged role, or a replayed request.
+    Conflict,
+    Invalid,
+    Unavailable,
+}
+
+const ROLES: [&str; 5] = ["owner", "admin", "operator", "approver", "viewer"];
+
+/// Who may change whom. Owners manage everyone else; admins manage only
+/// operators, approvers and viewers and cannot grant owner or admin. Nobody
+/// changes or removes themselves, so an organisation always keeps the owner
+/// who acted.
+pub(crate) fn may_change(actor: &str, target_role: &str, new_role: Option<&str>) -> bool {
+    let limited = |role: &str| matches!(role, "operator" | "approver" | "viewer");
+    match actor {
+        "owner" => true,
+        "admin" => limited(target_role) && new_role.is_none_or(limited),
+        _ => false,
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct TeamChangeResult {
+    schema_version: u8,
+    organization_id: Uuid,
+    account_address: String,
+    action: &'static str,
+    from_role: String,
+    /// The new role, or null when the member was removed.
+    role: Option<String>,
+    event_id: Uuid,
+}
+
+pub(crate) async fn apply_change(
+    pool: &PgPool,
+    organization: Uuid,
+    actor: &str,
+    nonce: Uuid,
+    change_target: &str,
+    new_role: Option<&str>,
+) -> Result<TeamChangeResult, ChangeError> {
+    if wallet::decode_account_address(change_target).is_none()
+        || change_target.len() != 56
+        || new_role.is_some_and(|r| !ROLES.contains(&r))
+    {
+        return Err(ChangeError::Invalid);
+    }
+    if change_target == actor {
+        return Err(ChangeError::Forbidden);
+    }
+    let db = |_: sqlx::Error| ChangeError::Unavailable;
+    let mut tx = pool.begin().await.map_err(db)?;
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM organizations WHERE id=$1 FOR UPDATE")
+            .bind(organization)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?;
+    if status.as_deref() != Some("active") {
+        return Err(ChangeError::NotFound);
+    }
+    // Lock both rows in a stable order (by subject) to avoid deadlocks
+    // between two managers changing each other.
+    let rows = sqlx::query(
+        "SELECT subject, role FROM organization_members
+         WHERE organization_id=$1 AND subject = ANY($2) AND revoked_at IS NULL
+         ORDER BY subject FOR UPDATE",
+    )
+    .bind(organization)
+    .bind([actor, change_target].as_slice())
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(db)?;
+    let role_of = |who: &str| {
+        rows.iter()
+            .find(|r| r.try_get::<String, _>("subject").ok().as_deref() == Some(who))
+            .and_then(|r| r.try_get::<String, _>("role").ok())
+    };
+    let Some(actor_role) = role_of(actor) else {
+        return Err(ChangeError::NotFound);
+    };
+    if !matches!(actor_role.as_str(), "owner" | "admin") {
+        return Err(ChangeError::Forbidden);
+    }
+    let Some(target_role) = role_of(change_target) else {
+        return Err(ChangeError::Conflict);
+    };
+    if !may_change(&actor_role, &target_role, new_role) {
+        return Err(ChangeError::Forbidden);
+    }
+    if new_role == Some(target_role.as_str()) {
+        return Err(ChangeError::Conflict);
+    }
+    let updated = match new_role {
+        Some(role) => sqlx::query(
+            "UPDATE organization_members SET role=$3
+             WHERE organization_id=$1 AND subject=$2 AND revoked_at IS NULL",
+        )
+        .bind(organization)
+        .bind(change_target)
+        .bind(role),
+        None => sqlx::query(
+            "UPDATE organization_members SET revoked_at=now()
+             WHERE organization_id=$1 AND subject=$2 AND revoked_at IS NULL",
+        )
+        .bind(organization)
+        .bind(change_target),
+    }
+    .execute(&mut *tx)
+    .await
+    .map_err(db)?;
+    if updated.rows_affected() != 1 {
+        return Err(ChangeError::Conflict);
+    }
+    let action = if new_role.is_some() {
+        "role_changed"
+    } else {
+        "removed"
+    };
+    let recorded = sqlx::query(
+        "INSERT INTO organization_member_events(id,organization_id,actor,subject,action,from_role,to_role)
+         VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(id) DO NOTHING",
+    )
+    .bind(nonce)
+    .bind(organization)
+    .bind(actor)
+    .bind(change_target)
+    .bind(action)
+    .bind(&target_role)
+    .bind(new_role)
+    .execute(&mut *tx)
+    .await
+    .map_err(db)?;
+    if recorded.rows_affected() != 1 {
+        return Err(ChangeError::Conflict);
+    }
+    tx.commit().await.map_err(db)?;
+    Ok(TeamChangeResult {
+        schema_version: 1,
+        organization_id: organization,
+        account_address: change_target.to_owned(),
+        action,
+        from_role: target_role,
+        role: new_role.map(str::to_owned),
+        event_id: nonce,
+    })
+}
+
+pub async fn post_organization_team(
+    State(state): State<Arc<AppState>>,
+    Path(organization): Path<Uuid>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let path = format!("/v1/account/organizations/{organization}/team");
+    let Some((account, Some(nonce))) = crate::account_auth::authorize_account_request(
+        &headers,
+        &state,
+        "POST",
+        &body,
+        unix_now(),
+        DOMAIN,
+        &path,
+    ) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Ok(change) = serde_json::from_slice::<TeamChange>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(pool) = state.db.as_ref() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let (target, role) = match &change {
+        TeamChange::ChangeRole {
+            account_address,
+            role,
+        } => (account_address.as_str(), Some(role.as_str())),
+        TeamChange::Remove { account_address } => (account_address.as_str(), None),
+    };
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        apply_change(pool, organization, &account, nonce, target, role),
+    )
+    .await
+    .unwrap_or(Err(ChangeError::Unavailable));
+    match outcome {
+        Ok(result) => (
+            [(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            )],
+            Json(result),
+        )
+            .into_response(),
+        Err(ChangeError::NotFound) => StatusCode::NOT_FOUND.into_response(),
+        Err(ChangeError::Forbidden) => StatusCode::FORBIDDEN.into_response(),
+        Err(ChangeError::Conflict) => StatusCode::CONFLICT.into_response(),
+        Err(ChangeError::Invalid) => StatusCode::BAD_REQUEST.into_response(),
+        Err(ChangeError::Unavailable) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
 
