@@ -32,7 +32,9 @@ fn account() -> String {
     let mut bytes = [0u8; 32];
     bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
     bytes[16..].copy_from_slice(Uuid::new_v4().as_bytes());
-    stellar_strkey::ed25519::PublicKey(bytes).to_string().to_string()
+    stellar_strkey::ed25519::PublicKey(bytes)
+        .to_string()
+        .to_string()
 }
 
 struct Api {
@@ -358,4 +360,141 @@ async fn unsigned_or_replayed_team_changes_are_refused() {
     let second = first.try_clone().unwrap();
     assert_eq!(api.http.execute(first).await.unwrap().status(), 200);
     assert_eq!(api.http.execute(second).await.unwrap().status(), 409);
+}
+
+impl Api {
+    async fn invite(&self, who: &str, body: Value) -> Response {
+        self.with_request_id(
+            Method::POST,
+            "stealthbridge-team-invites-v1",
+            "/v1/account/team-invites",
+            "",
+            who,
+            &body.to_string(),
+        )
+        .send()
+        .await
+        .unwrap()
+    }
+
+    async fn invites(&self, who: &str, org: Option<Uuid>) -> Value {
+        let scope = org.map(|o| o.to_string()).unwrap_or_default();
+        let res = self
+            .with_request_id(
+                Method::GET,
+                "stealthbridge-team-invites-v1",
+                "/v1/account/team-invites",
+                &scope,
+                who,
+                "",
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        res.json().await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn invitations_by_address_and_by_link_add_viewers() {
+    let api = Api::start().await;
+    let (owner, invitee, link_user, outsider) = (account(), account(), account(), account());
+    let org = api.create_org(&owner, "CI invitations").await;
+
+    // By Stellar address: owner invites, the invitee sees it and accepts.
+    let create =
+        json!({"action":"create","organization_id":org,"invited_account":invitee,"role":"viewer"});
+    assert_eq!(api.invite(&owner, create.clone()).await.status(), 204);
+    assert_eq!(api.invite(&owner, create).await.status(), 409);
+    let received = api.invites(&invitee, None).await;
+    let invitation = received["received"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(received["received"][0]["organization_id"], org.to_string());
+    assert_eq!(received["received"][0]["peer_address"], owner);
+    // Only the invited account can accept it.
+    let accept = json!({"action":"accept","invitation_id":invitation});
+    assert_eq!(api.invite(&outsider, accept.clone()).await.status(), 403);
+    assert_eq!(api.invite(&invitee, accept.clone()).await.status(), 204);
+    assert_eq!(api.invite(&invitee, accept).await.status(), 403);
+    // A viewer cannot invite.
+    let by_viewer = json!({"action":"create_link","organization_id":org});
+    assert_eq!(api.invite(&invitee, by_viewer).await.status(), 403);
+
+    // By link: the token is shown once, works once, for anyone signed in.
+    let res = api
+        .invite(
+            &owner,
+            json!({"action":"create_link","organization_id":org}),
+        )
+        .await;
+    assert_eq!(res.status(), 201);
+    let link: Value = res.json().await.unwrap();
+    let token = link["token_once"].as_str().unwrap().to_owned();
+    assert!(token.starts_with("sbinv_") && token.len() == 70);
+    assert_eq!(link["role"], "viewer");
+    let stored: String =
+        sqlx::query_scalar("SELECT token_sha256 FROM organization_invite_links WHERE id=$1")
+            .bind(
+                link["invitation_id"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<Uuid>()
+                    .unwrap(),
+            )
+            .fetch_one(&api.db)
+            .await
+            .unwrap();
+    assert_eq!(stored, hex::encode(Sha256::digest(token.as_bytes())));
+    // The creator cannot use their own link; a malformed token is invalid.
+    let use_link = json!({"action":"accept_link","token":token});
+    assert_eq!(api.invite(&owner, use_link.clone()).await.status(), 403);
+    let forged = json!({"action":"accept_link","token":"sbinv_nothex"});
+    assert_eq!(api.invite(&link_user, forged).await.status(), 400);
+    let res = api.invite(&link_user, use_link.clone()).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(
+        res.json::<Value>().await.unwrap()["organization_name"],
+        "CI invitations"
+    );
+    assert_eq!(api.invite(&outsider, use_link).await.status(), 403);
+
+    // The owner sees the link as accepted, by whom.
+    let sent = api.invites(&owner, Some(org)).await;
+    assert_eq!(sent["links_available"], true);
+    assert_eq!(sent["links"][0]["status"], "accepted");
+    assert_eq!(sent["links"][0]["accepted_by"], link_user);
+    assert_eq!(sent["sent"][0]["status"], "accepted");
+
+    // A revoked link cannot be used.
+    let link: Value = api
+        .invite(
+            &owner,
+            json!({"action":"create_link","organization_id":org}),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let revoke = json!({"action":"revoke_link","invitation_id":link["invitation_id"]});
+    assert_eq!(api.invite(&outsider, revoke.clone()).await.status(), 403);
+    assert_eq!(api.invite(&owner, revoke).await.status(), 204);
+    let late = json!({"action":"accept_link","token":link["token_once"]});
+    assert_eq!(api.invite(&outsider, late).await.status(), 403);
+
+    // Both newcomers are viewers on the roster.
+    let team: Value = api.team(org, &owner).await.json().await.unwrap();
+    let roles: Vec<(&str, &str)> = team["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                m["account_address"].as_str().unwrap(),
+                m["role"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(roles.len(), 3);
+    assert!(roles.contains(&(invitee.as_str(), "viewer")));
+    assert!(roles.contains(&(link_user.as_str(), "viewer")));
 }

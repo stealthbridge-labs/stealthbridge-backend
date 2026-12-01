@@ -1,4 +1,7 @@
-//! Opt-in Testnet viewer invitations (always on; schema 202610270001).
+//! Testnet viewer invitations (always on; schema 202610270001), by Stellar
+//! address or by single-use link (schema 202612030001). An invitee always
+//! joins as a viewer; an owner or admin then changes the role on the team
+//! route.
 //! No business KYC, payment privilege, wallet transaction or email collection.
 use crate::{server::AppState, wallet};
 use axum::{
@@ -48,6 +51,10 @@ struct InviteDirectory {
     business_verified: bool,
     payment_execution_enabled: bool,
     organization_payment_authorized: bool,
+    /// Invitation links of organisations the caller manages.
+    links: Vec<LinkRecord>,
+    /// False until migration 202612030001 is applied.
+    links_available: bool,
 }
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -63,6 +70,65 @@ enum InviteAction {
     Revoke {
         invitation_id: Uuid,
     },
+    /// A single-use viewer link: whoever signs in and presents the token
+    /// joins. The token is returned once and only its SHA-256 is stored.
+    CreateLink {
+        organization_id: Uuid,
+    },
+    AcceptLink {
+        token: String,
+    },
+    RevokeLink {
+        invitation_id: Uuid,
+    },
+}
+
+/// What a successful action produced, for the response and webhooks.
+#[derive(Debug)]
+pub(crate) enum Applied {
+    Done,
+    /// The caller joined `organization_id` as a viewer.
+    Joined {
+        organization_id: Uuid,
+        organization_name: String,
+        /// Address invitations keep their original 204 response.
+        via_link: bool,
+    },
+    Link {
+        organization_id: Uuid,
+        token: String,
+        expires_at_unix: i64,
+    },
+}
+
+const LINK_PREFIX: &str = "sbinv_";
+
+fn new_link_token() -> String {
+    format!(
+        "{LINK_PREFIX}{}{}",
+        Uuid::new_v4().simple(),
+        Uuid::new_v4().simple()
+    )
+}
+
+fn link_token_hash(token: &str) -> Option<String> {
+    let body = token.strip_prefix(LINK_PREFIX)?;
+    if body.len() != 64 || !body.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    Some(hex::encode(Sha256::digest(token.as_bytes())))
+}
+
+#[derive(Serialize)]
+struct LinkRecord {
+    id: Uuid,
+    organization_id: Uuid,
+    organization_name: String,
+    role: &'static str,
+    status: String,
+    accepted_by: Option<String>,
+    created_at_unix: i64,
+    expires_at_unix: i64,
 }
 #[derive(Debug)]
 enum InviteError {
@@ -197,6 +263,43 @@ async fn list(
     .bind(organization)
     .fetch_all(pool)
     .await?;
+    let links = sqlx::query(
+        r#"SELECT l.id,l.organization_id,o.display_name,l.accepted_by,
+    EXTRACT(EPOCH FROM l.created_at)::bigint created_at_unix,
+    EXTRACT(EPOCH FROM l.expires_at)::bigint expires_at_unix,
+    CASE WHEN l.accepted_at IS NOT NULL THEN 'accepted'
+         WHEN l.revoked_at IS NOT NULL THEN 'revoked'
+         WHEN l.expires_at<=now() THEN 'expired'
+         ELSE 'pending' END::text link_status
+   FROM organization_invite_links l
+   JOIN organizations o ON o.id=l.organization_id
+   JOIN organization_members m ON m.organization_id=o.id
+   WHERE m.subject=$1 AND m.role IN ('owner','admin')
+    AND m.revoked_at IS NULL AND o.status='active'
+    AND ($2::uuid IS NULL OR l.organization_id=$2)
+   ORDER BY l.created_at DESC,l.id DESC LIMIT 20"#,
+    )
+    .bind(account)
+    .bind(organization)
+    .fetch_all(pool)
+    .await;
+    let links_available = links.is_ok();
+    let links = links
+        .unwrap_or_default()
+        .iter()
+        .map(|row| {
+            Ok(LinkRecord {
+                id: row.try_get("id")?,
+                organization_id: row.try_get("organization_id")?,
+                organization_name: row.try_get("display_name")?,
+                role: "viewer",
+                status: row.try_get("link_status")?,
+                accepted_by: row.try_get("accepted_by")?,
+                created_at_unix: row.try_get("created_at_unix")?,
+                expires_at_unix: row.try_get("expires_at_unix")?,
+            })
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
     let received_more = received.len() > PAGE;
     let sent_more = sent.len() > PAGE;
     Ok(InviteDirectory {
@@ -219,6 +322,8 @@ async fn list(
         business_verified: false,
         payment_execution_enabled: false,
         organization_payment_authorized: false,
+        links,
+        links_available,
     })
 }
 async fn require_manager(
@@ -254,8 +359,9 @@ async fn apply(
     account: &str,
     request_id: Uuid,
     action: InviteAction,
-) -> Result<(), InviteError> {
+) -> Result<Applied, InviteError> {
     let mut tx = pool.begin().await?;
+    let mut applied = Applied::Done;
     match action {
         InviteAction::Create {
             organization_id,
@@ -409,6 +515,16 @@ async fn apply(
             if updated.rows_affected() != 1 {
                 return Err(InviteError::Conflict);
             }
+            let organization_name: String =
+                sqlx::query_scalar("SELECT display_name FROM organizations WHERE id=$1")
+                    .bind(org)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            applied = Applied::Joined {
+                organization_id: org,
+                organization_name,
+                via_link: false,
+            };
         }
         InviteAction::Revoke { invitation_id } => {
             if invitation_id.is_nil() {
@@ -435,9 +551,145 @@ async fn apply(
                 return Err(InviteError::Conflict);
             }
         }
+        InviteAction::CreateLink { organization_id } => {
+            if organization_id.is_nil() {
+                return Err(InviteError::Invalid);
+            }
+            require_manager(&mut tx, organization_id, account).await?;
+            let open: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM organization_invite_links WHERE organization_id=$1
+     AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at>now()",
+            )
+            .bind(organization_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if open >= MAX_OPEN {
+                return Err(InviteError::Conflict);
+            }
+            let token = new_link_token();
+            let hash = link_token_hash(&token).ok_or(InviteError::Invalid)?;
+            let expires: i64 = sqlx::query_scalar(
+                "INSERT INTO organization_invite_links(id,organization_id,token_sha256,created_by,expires_at)
+     VALUES($1,$2,$3,$4,now()+INTERVAL '7 days')
+     RETURNING EXTRACT(EPOCH FROM expires_at)::bigint",
+            )
+            .bind(request_id)
+            .bind(organization_id)
+            .bind(hash)
+            .bind(account)
+            .fetch_one(&mut *tx)
+            .await?;
+            applied = Applied::Link {
+                organization_id,
+                token,
+                expires_at_unix: expires,
+            };
+        }
+        InviteAction::AcceptLink { token } => {
+            let hash = link_token_hash(&token).ok_or(InviteError::Invalid)?;
+            let org: Uuid = sqlx::query_scalar(
+                "SELECT organization_id FROM organization_invite_links WHERE token_sha256=$1",
+            )
+            .bind(&hash)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(InviteError::Denied)?;
+            // Same lock order as address invitations: organisation, then link.
+            let status: String =
+                sqlx::query_scalar("SELECT status FROM organizations WHERE id=$1 FOR UPDATE")
+                    .bind(org)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or(InviteError::Denied)?;
+            if status != "active" {
+                return Err(InviteError::Denied);
+            }
+            let row = sqlx::query(
+                "SELECT id,created_by,
+     (accepted_at IS NULL AND revoked_at IS NULL AND expires_at>clock_timestamp()) AS open
+     FROM organization_invite_links WHERE token_sha256=$1 AND organization_id=$2 FOR UPDATE",
+            )
+            .bind(&hash)
+            .bind(org)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(InviteError::Denied)?;
+            let link: Uuid = row.try_get("id")?;
+            let creator: String = row.try_get("created_by")?;
+            if !row.try_get::<bool, _>("open")? || creator == account {
+                return Err(InviteError::Denied);
+            }
+            // The link is only as good as its creator's current authority.
+            let creator_role = sqlx::query_scalar::<_, String>(
+                "SELECT role FROM organization_members WHERE organization_id=$1 AND subject=$2
+     AND revoked_at IS NULL FOR UPDATE",
+            )
+            .bind(org)
+            .bind(&creator)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if !matches!(creator_role.as_deref(), Some("owner" | "admin")) {
+                return Err(InviteError::Denied);
+            }
+            // Existing or removed members cannot use a link to rejoin.
+            let written = sqlx::query(
+                "INSERT INTO organization_members(organization_id,subject,role)
+     VALUES($1,$2,'viewer') ON CONFLICT DO NOTHING",
+            )
+            .bind(org)
+            .bind(account)
+            .execute(&mut *tx)
+            .await?;
+            if written.rows_affected() != 1 {
+                return Err(InviteError::Conflict);
+            }
+            sqlx::query(
+                "UPDATE organization_invite_links SET accepted_by=$2,accepted_at=clock_timestamp()
+     WHERE id=$1",
+            )
+            .bind(link)
+            .bind(account)
+            .execute(&mut *tx)
+            .await?;
+            let organization_name: String =
+                sqlx::query_scalar("SELECT display_name FROM organizations WHERE id=$1")
+                    .bind(org)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            applied = Applied::Joined {
+                organization_id: org,
+                organization_name,
+                via_link: true,
+            };
+        }
+        InviteAction::RevokeLink { invitation_id } => {
+            if invitation_id.is_nil() {
+                return Err(InviteError::Invalid);
+            }
+            let org: Uuid = sqlx::query_scalar(
+                "SELECT organization_id FROM organization_invite_links WHERE id=$1",
+            )
+            .bind(invitation_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(InviteError::Denied)?;
+            require_manager(&mut tx, org, account).await?;
+            let updated = sqlx::query(
+                "UPDATE organization_invite_links SET revoked_at=now()
+     WHERE id=$1 AND organization_id=$2 AND accepted_at IS NULL
+      AND revoked_at IS NULL AND expires_at>now()",
+            )
+            .bind(invitation_id)
+            .bind(org)
+            .execute(&mut *tx)
+            .await?;
+            if updated.rows_affected() != 1 {
+                return Err(InviteError::Conflict);
+            }
+        }
     }
     tx.commit().await?;
-    Ok(())
+    Ok(applied)
 }
 fn error_response(error: InviteError) -> Response {
     match error {
@@ -531,7 +783,49 @@ pub async fn post_invites(
     )
     .await
     {
-        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(
+            Applied::Done
+            | Applied::Joined {
+                via_link: false, ..
+            },
+        )) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(Applied::Joined {
+            organization_id,
+            organization_name,
+            via_link: true,
+        })) => (
+            [(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private,no-store"),
+            )],
+            Json(serde_json::json!({
+                "schema_version": 1,
+                "organization_id": organization_id,
+                "organization_name": organization_name,
+                "role": "viewer",
+            })),
+        )
+            .into_response(),
+        Ok(Ok(Applied::Link {
+            organization_id,
+            token,
+            expires_at_unix,
+        })) => (
+            StatusCode::CREATED,
+            [(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private,no-store"),
+            )],
+            Json(serde_json::json!({
+                "schema_version": 1,
+                "invitation_id": request_id,
+                "organization_id": organization_id,
+                "role": "viewer",
+                "token_once": token,
+                "expires_at_unix": expires_at_unix,
+            })),
+        )
+            .into_response(),
         Ok(Err(error)) => error_response(error),
         _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
