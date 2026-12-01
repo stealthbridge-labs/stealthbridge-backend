@@ -109,11 +109,13 @@ Documented in [`api/openapi.yaml`](api/openapi.yaml) (mirrored by the SDK). Ever
 | --- | --- | --- |
 | `/v1/account/profile` | GET, PATCH | Display name, use, country of residence |
 | `/v1/account/directory` | GET | Organisations the account belongs to, with role |
-| `/v1/account/business-onboarding` | GET, POST, PATCH, DELETE | Register a business, correct its name, withdraw an untouched application |
-| `/v1/account/team-invites` | GET, POST | Invitations for this account; accept or decline |
-| `/v1/account/organizations/{id}/team` | GET | Members and pending invitations (owners and admins) |
+| `/v1/account/business-onboarding` | GET, POST, PATCH, DELETE | Create a business workspace (active on Testnet, never "verified"), rename it, delete a single-member one |
+| `/v1/account/team-invites` | GET, POST | Invite by Stellar address or single-use link; accept, revoke |
+| `/v1/account/organizations/{id}/team` | GET, POST | Members (owners and admins); change a role or remove a member |
 | `/v1/account/beneficiaries` | GET, PUT, DELETE | Saved recipients (flag-gated) |
-| `/v1/business/webhooks` | GET, PUT, DELETE | Organisation webhook endpoints (HTTPS, no private hosts) |
+| `/v1/business/webhooks` | GET, PUT, DELETE | Organisation webhook endpoints (HTTPS, no private hosts); signing secret shown once |
+| `/v1/business/webhooks/test` | POST | Send a signed `webhook.test` event to one endpoint now |
+| `/v1/business/webhooks/deliveries` | GET | Latest delivery attempts for one endpoint |
 | `/v1/business/api-credentials` | GET, POST, DELETE | Issue and revoke API credentials; only a SHA-256 hash is stored |
 | `/v1/account/smart-accounts/oz/relay` | POST | Fee relay for OpenZeppelin passkey accounts |
 
@@ -217,6 +219,7 @@ src/
   account_auth.rs        BFF request signature verification
   account_profile.rs, account_directory.rs, account_beneficiaries.rs
   business_onboarding.rs, organization_team.rs, team_invites.rs, account_operations.rs (webhooks, API credentials)
+  webhook_delivery.rs    webhook signing secrets, signatures, address policy and delivery
   authz.rs, org_auth.rs  roles, permissions, membership checks, organisation login challenges
   feature_readiness.rs   /v1/diagnostics/features
   oz_relay.rs, relayer.rs   scoped fee relay

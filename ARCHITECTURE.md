@@ -19,7 +19,7 @@ Public, read-only (documented in `api/openapi.yaml`):
 
 Account routes (called by the frontend BFF, each request HMAC-signed for one account, method, path, body, fresh timestamp and single-use nonce; `src/account_auth.rs`):
 
-`/v1/account/profile`, `/v1/account/directory`, `/v1/account/beneficiaries`, `/v1/account/business-onboarding`, `/v1/account/team-invites`, `/v1/account/organizations/{id}/team`, `/v1/business/webhooks`, `/v1/business/api-credentials`, and the relay `POST /v1/account/smart-accounts/oz/relay`.
+`/v1/account/profile`, `/v1/account/directory`, `/v1/account/beneficiaries`, `/v1/account/business-onboarding`, `/v1/account/team-invites`, `/v1/account/organizations/{id}/team`, `/v1/business/webhooks` (with `/test` and `/deliveries`), `/v1/business/api-credentials`, and the relay `POST /v1/account/smart-accounts/oz/relay`.
 
 ## Fee relay (`src/oz_relay.rs`)
 

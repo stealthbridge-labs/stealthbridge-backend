@@ -495,6 +495,26 @@ pub async fn post_organization_team(
     )
     .await
     .unwrap_or(Err(ChangeError::Unavailable));
+    if let Ok(result) = &outcome {
+        let event = if result.role.is_some() {
+            "team.member_role_changed"
+        } else {
+            "team.member_removed"
+        };
+        crate::webhook_delivery::dispatch(
+            pool,
+            &state,
+            organization,
+            event,
+            serde_json::json!({
+                "account_address": result.account_address,
+                "from_role": result.from_role,
+                "role": result.role,
+                "changed_by": account,
+            }),
+        )
+        .await;
+    }
     match outcome {
         Ok(result) => (
             [(

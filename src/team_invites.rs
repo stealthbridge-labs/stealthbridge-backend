@@ -777,12 +777,31 @@ pub async fn post_invites(
     let Some(db) = state.db.as_ref() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    match tokio::time::timeout(
+    let outcome = tokio::time::timeout(
         Duration::from_secs(7),
         apply(db, &account, request_id, action),
     )
-    .await
+    .await;
+    if let Ok(Ok(Applied::Joined {
+        organization_id,
+        via_link,
+        ..
+    })) = &outcome
     {
+        crate::webhook_delivery::dispatch(
+            db,
+            &state,
+            *organization_id,
+            "team.member_joined",
+            serde_json::json!({
+                "account_address": account,
+                "role": "viewer",
+                "via": if *via_link { "link" } else { "address_invitation" },
+            }),
+        )
+        .await;
+    }
+    match outcome {
         Ok(Ok(
             Applied::Done
             | Applied::Joined {

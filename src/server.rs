@@ -1130,6 +1130,15 @@ pub fn router(state: AppState) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(2048)),
         )
         .route(
+            "/v1/business/webhooks/test",
+            axum::routing::post(crate::account_operations::test_webhook)
+                .layer(axum::extract::DefaultBodyLimit::max(512)),
+        )
+        .route(
+            "/v1/business/webhooks/deliveries",
+            get(crate::account_operations::list_webhook_deliveries),
+        )
+        .route(
             "/v1/business/api-credentials",
             get(crate::account_operations::list_api_credentials)
                 .post(crate::account_operations::issue_api_credential)

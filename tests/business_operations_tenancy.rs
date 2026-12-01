@@ -83,7 +83,7 @@ async fn pending_orgs_are_refused_and_webhook_rotation_keeps_hash_consistent() {
     let hook = Uuid::new_v4();
     let body = json!({"organization_id":org,"id":hook,
         "endpoint_url":"https://hooks.tenancy-test.example/stealthbridge",
-        "subscribed_events":"settlement.updated","enabled":true})
+        "subscribed_events":"team.member_joined","enabled":true})
     .to_string();
 
     // H-5: a self-registered, unverified (pending) organization is refused,

@@ -1,5 +1,7 @@
 //! Organization-scoped business webhooks and API credentials stored in
-//! PostgreSQL, for fintechs integrating StealthBridge (Phase 3).
+//! PostgreSQL, for fintechs integrating StealthBridge (Phase 3). API
+//! credentials are issued and revoked here; no route accepts them yet.
+//! Webhook signing and delivery live in `webhook_delivery`.
 //! Uses canonical HMAC BFF attestation (`authorize_account_request`),
 //! single-use nonce replay receipts, and tenant RBAC against `organization_members`.
 
@@ -134,7 +136,7 @@ async fn claim_nonce(
     Ok(inserted.is_some())
 }
 
-// ---------- 1. Smart Account Bindings (/v1/account/smart-accounts) ----------
+// ---------- Webhooks (/v1/business/webhooks) ----------
 
 #[derive(Deserialize)]
 pub struct OrgQuery {
@@ -216,7 +218,12 @@ pub async fn list_webhooks(
         .collect();
     (
         [(header::CACHE_CONTROL, "private, no-store")],
-        Json(serde_json::json!({ "schema_version": 1, "organization_id": query.organization_id, "items": items })),
+        Json(serde_json::json!({
+            "schema_version": 1,
+            "organization_id": query.organization_id,
+            "items": items,
+            "supported_events": crate::webhook_delivery::EVENTS,
+        })),
     )
         .into_response()
 }
@@ -236,7 +243,7 @@ pub async fn upsert_webhook(
         return StatusCode::BAD_REQUEST.into_response();
     };
     if !valid_https_webhook_url(&payload.endpoint_url)
-        || !valid_label(&payload.subscribed_events, 3, 256)
+        || !crate::webhook_delivery::valid_event_list(&payload.subscribed_events)
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -256,16 +263,34 @@ pub async fn upsert_webhook(
     else {
         return StatusCode::CONFLICT.into_response();
     };
-    let raw_secret = format!(
-        "sbwh_test_{}{}",
-        Uuid::new_v4().simple(),
-        Uuid::new_v4().simple()
-    );
+    // Derived (see webhook_delivery) so deliveries can be signed. Every save
+    // must rotate it, so updated_at strictly increases even for two saves
+    // in the same second. Only its SHA-256 is stored.
+    let Ok(previous) = sqlx::query_scalar::<_, i64>(
+        "SELECT updated_at_unix FROM business_webhooks
+         WHERE organization_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(payload.organization_id)
+    .bind(payload.id)
+    .fetch_optional(&mut *tx)
+    .await
+    else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let updated_at = previous.map_or(now, |p| now.max(p + 1));
+    let Some(raw_secret) = crate::webhook_delivery::signing_secret(
+        &state,
+        payload.organization_id,
+        payload.id,
+        updated_at,
+    ) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let prefix: String = raw_secret.chars().take(14).collect();
     let secret_sha256 = hex::encode(Sha256::digest(raw_secret.as_bytes()));
     if sqlx::query(
         "INSERT INTO business_webhooks(organization_id, id, endpoint_url, subscribed_events, secret_prefix, secret_sha256, enabled, created_by, created_at_unix, updated_at_unix)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
          ON CONFLICT(organization_id, id) DO UPDATE
          SET endpoint_url = EXCLUDED.endpoint_url, subscribed_events = EXCLUDED.subscribed_events,
              enabled = EXCLUDED.enabled, updated_at_unix = EXCLUDED.updated_at_unix,
@@ -280,6 +305,7 @@ pub async fn upsert_webhook(
     .bind(payload.enabled)
     .bind(&account)
     .bind(now)
+    .bind(updated_at)
     .execute(&mut *tx)
     .await
     .is_err()
@@ -296,7 +322,7 @@ pub async fn upsert_webhook(
             "id": payload.id,
             "secret_prefix": prefix,
             "signing_secret_once": raw_secret,
-            "updated_at_unix": now
+            "updated_at_unix": updated_at
         })),
     )
         .into_response()
@@ -500,6 +526,19 @@ pub async fn issue_api_credential(
     if tx.commit().await.is_err() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
+    crate::webhook_delivery::dispatch(
+        db,
+        &state,
+        payload.organization_id,
+        "api_credential.created",
+        serde_json::json!({
+            "id": payload.id,
+            "label": payload.label,
+            "key_prefix": key_prefix,
+            "created_by": account,
+        }),
+    )
+    .await;
     (
         [(header::CACHE_CONTROL, "private, no-store")],
         Json(serde_json::json!({
@@ -550,7 +589,7 @@ pub async fn revoke_api_credential(
     else {
         return StatusCode::CONFLICT.into_response();
     };
-    let _ = sqlx::query(
+    let revoked = sqlx::query(
         "UPDATE business_api_credentials SET revoked_at_unix = $1
          WHERE organization_id = $2 AND id = $3 AND revoked_at_unix IS NULL",
     )
@@ -558,13 +597,197 @@ pub async fn revoke_api_credential(
     .bind(payload.organization_id)
     .bind(payload.id)
     .execute(&mut *tx)
-    .await;
+    .await
+    .map(|done| done.rows_affected() == 1);
+    let Ok(revoked) = revoked else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     if tx.commit().await.is_err() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
+    // Unknown or already revoked: nothing changed (idempotent for the caller).
+    if !revoked {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    crate::webhook_delivery::dispatch(
+        db,
+        &state,
+        payload.organization_id,
+        "api_credential.revoked",
+        serde_json::json!({ "id": payload.id, "revoked_by": account }),
+    )
+    .await;
     (
         [(header::CACHE_CONTROL, "private, no-store")],
         Json(serde_json::json!({ "revoked": true, "id": payload.id, "revoked_at_unix": now })),
+    )
+        .into_response()
+}
+
+// ---------- Webhook test event and delivery history ----------
+
+const WH_TEST_PATH: &str = "/v1/business/webhooks/test";
+const WH_DELIVERIES_PATH: &str = "/v1/business/webhooks/deliveries";
+
+#[derive(Deserialize)]
+pub struct DeliveriesQuery {
+    pub organization_id: Uuid,
+    pub webhook_id: Uuid,
+}
+
+/// POST /v1/business/webhooks/test: owner/admin sends a signed
+/// `webhook.test` event to one endpoint now, enabled or not, and gets the
+/// attempt back.
+pub async fn test_webhook(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let now = now_unix();
+    let Some((account, Some(nonce))) = authorize_account_request(
+        &headers,
+        &state,
+        "POST",
+        &body,
+        now,
+        WH_DOMAIN,
+        WH_TEST_PATH,
+    ) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Ok(payload) = serde_json::from_slice::<DeleteOrgItem>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(db) = state.db.as_ref() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(Some((role, _))) = resolve_org_role(db, &account, payload.organization_id).await else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if !matches!(role.as_str(), "owner" | "admin") {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(mut tx) = db.begin().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(true) = claim_nonce(
+        &mut tx,
+        "business_webhook_receipts",
+        nonce,
+        &account,
+        "POST",
+    )
+    .await
+    else {
+        return StatusCode::CONFLICT.into_response();
+    };
+    if tx.commit().await.is_err() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let Ok(row) = sqlx::query(
+        "SELECT endpoint_url, secret_sha256, updated_at_unix FROM business_webhooks
+         WHERE organization_id = $1 AND id = $2",
+    )
+    .bind(payload.organization_id)
+    .bind(payload.id)
+    .fetch_optional(db)
+    .await
+    else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Some(row) = row else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let endpoint = crate::webhook_delivery::Endpoint {
+        id: payload.id,
+        url: row.try_get("endpoint_url").unwrap_or_default(),
+        secret_sha256: row.try_get("secret_sha256").unwrap_or_default(),
+        updated_at_unix: row.try_get("updated_at_unix").unwrap_or(0),
+    };
+    let (delivery, recorded) = crate::webhook_delivery::deliver_event(
+        db,
+        &state,
+        payload.organization_id,
+        &endpoint,
+        "webhook.test",
+        serde_json::json!({ "sent_by": account }),
+    )
+    .await;
+    (
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(serde_json::json!({
+            "schema_version": 1,
+            "delivery": delivery,
+            "recorded": recorded,
+        })),
+    )
+        .into_response()
+}
+
+/// GET /v1/business/webhooks/deliveries?organization_id=…&webhook_id=…:
+/// the latest 50 attempts for one endpoint (owner/admin/operator).
+pub async fn list_webhook_deliveries(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<DeliveriesQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let Some((account, _)) = authorize_account_request(
+        &headers,
+        &state,
+        "GET",
+        &[],
+        now_unix(),
+        WH_DOMAIN,
+        WH_DELIVERIES_PATH,
+    ) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(db) = state.db.as_ref() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(Some((role, _))) = resolve_org_role(db, &account, query.organization_id).await else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if !matches!(role.as_str(), "owner" | "admin" | "operator") {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let rows = sqlx::query(
+        "SELECT id, event_id, event_type, status, http_status, failure, duration_ms, attempted_at_unix
+         FROM business_webhook_deliveries WHERE organization_id = $1 AND webhook_id = $2
+         ORDER BY attempted_at_unix DESC, id LIMIT 50",
+    )
+    .bind(query.organization_id)
+    .bind(query.webhook_id)
+    .fetch_all(db)
+    .await;
+    // Missing table (migration 202612030001 not applied): say so, no 5xx.
+    let available = rows.is_ok();
+    let items: Vec<serde_json::Value> = rows
+        .unwrap_or_default()
+        .into_iter()
+        .map(|row| {
+            serde_json::json!({
+                "id": row.try_get::<Uuid, _>("id").unwrap_or_default(),
+                "webhook_id": query.webhook_id,
+                "event_id": row.try_get::<Uuid, _>("event_id").unwrap_or_default(),
+                "event_type": row.try_get::<String, _>("event_type").unwrap_or_default(),
+                "status": row.try_get::<String, _>("status").unwrap_or_default(),
+                "http_status": row.try_get::<Option<i16>, _>("http_status").unwrap_or(None),
+                "failure": row.try_get::<Option<String>, _>("failure").unwrap_or(None),
+                "duration_ms": row.try_get::<i32, _>("duration_ms").unwrap_or(0),
+                "attempted_at_unix": row.try_get::<i64, _>("attempted_at_unix").unwrap_or(0),
+            })
+        })
+        .collect();
+    (
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(serde_json::json!({
+            "schema_version": 1,
+            "organization_id": query.organization_id,
+            "webhook_id": query.webhook_id,
+            "deliveries_available": available,
+            "items": items,
+        })),
     )
         .into_response()
 }

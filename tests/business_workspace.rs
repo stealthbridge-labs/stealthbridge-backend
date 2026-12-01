@@ -498,3 +498,336 @@ async fn invitations_by_address_and_by_link_add_viewers() {
     assert!(roles.contains(&(invitee.as_str(), "viewer")));
     assert!(roles.contains(&(link_user.as_str(), "viewer")));
 }
+
+const KEYS: (&str, &str) = (
+    "stealthbridge-business-api-credentials-v1",
+    "/v1/business/api-credentials",
+);
+const HOOKS: (&str, &str) = (
+    "stealthbridge-business-webhooks-v1",
+    "/v1/business/webhooks",
+);
+
+impl Api {
+    async fn ops(
+        &self,
+        method: Method,
+        (domain, path): (&str, &str),
+        who: &str,
+        body: Value,
+    ) -> Response {
+        self.canonical(method, domain, path, "", who, &body.to_string())
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn ops_get(&self, (domain, path): (&str, &str), query: &str, who: &str) -> Response {
+        self.canonical(Method::GET, domain, path, query, who, "")
+            .send()
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn api_credentials_are_shown_once_listed_and_revoked_by_managers_only() {
+    let api = Api::start().await;
+    let (owner, viewer, outsider) = (account(), account(), account());
+    let org = api.create_org(&owner, "CI API keys").await;
+    api.add_member(org, &viewer, "viewer").await;
+    let id = Uuid::new_v4();
+    let issue = json!({"organization_id":org,"id":id,"label":"CI server","scopes":"read"});
+
+    // Viewers and outsiders cannot issue.
+    assert_eq!(
+        api.ops(Method::POST, KEYS, &viewer, issue.clone())
+            .await
+            .status(),
+        403
+    );
+    assert_eq!(
+        api.ops(Method::POST, KEYS, &outsider, issue.clone())
+            .await
+            .status(),
+        403
+    );
+
+    let res = api.ops(Method::POST, KEYS, &owner, issue.clone()).await;
+    assert_eq!(res.status(), 200);
+    let issued: Value = res.json().await.unwrap();
+    let token = issued["token_once"].as_str().unwrap().to_owned();
+    assert!(token.starts_with("sb_test_") && token.len() == 72);
+    assert_eq!(issued["key_prefix"], &token[..16]);
+    // Only the hash is stored.
+    let stored: String = sqlx::query_scalar(
+        "SELECT secret_sha256 FROM business_api_credentials WHERE organization_id=$1 AND id=$2",
+    )
+    .bind(org)
+    .bind(id)
+    .fetch_one(&api.db)
+    .await
+    .unwrap();
+    assert_eq!(stored, hex::encode(Sha256::digest(token.as_bytes())));
+    // Same id again: conflict.
+    assert_eq!(
+        api.ops(Method::POST, KEYS, &owner, issue).await.status(),
+        409
+    );
+
+    // The list never contains the token.
+    let query = format!("?organization_id={org}");
+    let res = api.ops_get(KEYS, &query, &owner).await;
+    assert_eq!(res.status(), 200);
+    let listed: Value = res.json().await.unwrap();
+    assert_eq!(listed["items"][0]["id"], id.to_string());
+    assert!(listed["items"][0]["revoked_at_unix"].is_null());
+    assert!(!listed.to_string().contains(&token));
+    assert_eq!(api.ops_get(KEYS, &query, &viewer).await.status(), 403);
+
+    // Revoke: managers only, once.
+    let revoke = json!({"organization_id":org,"id":id});
+    assert_eq!(
+        api.ops(Method::DELETE, KEYS, &viewer, revoke.clone())
+            .await
+            .status(),
+        403
+    );
+    let res = api.ops(Method::DELETE, KEYS, &owner, revoke.clone()).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.json::<Value>().await.unwrap()["revoked"], true);
+    assert_eq!(
+        api.ops(Method::DELETE, KEYS, &owner, revoke).await.status(),
+        404
+    );
+    let listed: Value = api
+        .ops_get(KEYS, &query, &owner)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(listed["items"][0]["revoked_at_unix"].as_i64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn webhooks_are_signed_delivered_and_every_attempt_is_recorded() {
+    use axum::{body::Bytes, http::HeaderMap, routing::post, Router};
+    use stealthbridge_backend::webhook_delivery;
+    let api = Api::start().await;
+    let (owner, viewer, member) = (account(), account(), account());
+    let org = api.create_org(&owner, "CI webhooks").await;
+    api.add_member(org, &viewer, "viewer").await;
+    api.add_member(org, &member, "viewer").await;
+    let hook = Uuid::new_v4();
+    // `.invalid` never resolves, so real deliveries fail at DNS here; the
+    // signed request itself is checked against a local receiver below.
+    let url = "https://hooks.ci-receiver.invalid/stealthbridge";
+    let save = |events: &str| {
+        json!({"organization_id":org,"id":hook,"endpoint_url":url,
+        "subscribed_events":events,"enabled":true})
+    };
+
+    assert_eq!(
+        api.ops(Method::PUT, HOOKS, &owner, save("settlement.updated"))
+            .await
+            .status(),
+        400
+    );
+    assert_eq!(
+        api.ops(Method::PUT, HOOKS, &viewer, save("*"))
+            .await
+            .status(),
+        403
+    );
+    let res = api
+        .ops(
+            Method::PUT,
+            HOOKS,
+            &owner,
+            save("team.member_role_changed,webhook.test"),
+        )
+        .await;
+    assert_eq!(res.status(), 200);
+    let saved: Value = res.json().await.unwrap();
+    let secret = saved["signing_secret_once"].as_str().unwrap().to_owned();
+    assert!(secret.starts_with("sbwh_test_"));
+    assert_eq!(saved["secret_prefix"], &secret[..14]);
+
+    let query = format!("?organization_id={org}");
+    let listed: Value = api
+        .ops_get(HOOKS, &query, &owner)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        listed["items"][0]["subscribed_events"],
+        "team.member_role_changed,webhook.test"
+    );
+    assert!(!listed.to_string().contains(&secret));
+    assert_eq!(listed["supported_events"].as_array().unwrap().len(), 6);
+    assert_eq!(api.ops_get(HOOKS, &query, &viewer).await.status(), 403);
+
+    // The secret shown once is the one deliveries are signed with.
+    let updated: i64 = sqlx::query_scalar(
+        "SELECT updated_at_unix FROM business_webhooks WHERE organization_id=$1 AND id=$2",
+    )
+    .bind(org)
+    .bind(hook)
+    .fetch_one(&api.db)
+    .await
+    .unwrap();
+    let state = AppState::from_env().await.unwrap();
+    assert_eq!(
+        webhook_delivery::signing_secret(&state, org, hook, updated).unwrap(),
+        secret
+    );
+
+    // Signed delivery, as a receiver sees it.
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::channel::<(HeaderMap, Bytes)>(1);
+    let receiver = Router::new().route(
+        "/hook",
+        post(move |headers: HeaderMap, body: Bytes| {
+            let seen_tx = seen_tx.clone();
+            async move {
+                seen_tx.send((headers, body)).await.unwrap();
+                "ok"
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = format!("http://{}/hook", listener.local_addr().unwrap());
+    tokio::spawn(async move { serve(listener, receiver).await.unwrap() });
+    let event_id = Uuid::new_v4();
+    let body = br#"{"type":"webhook.test"}"#;
+    let outcome = webhook_delivery::send(
+        &Client::new(),
+        &local,
+        &secret,
+        "webhook.test",
+        event_id,
+        body,
+        1_800_000_000,
+    )
+    .await;
+    assert_eq!(outcome.status, "delivered");
+    assert_eq!(outcome.http_status, Some(200));
+    let (headers, received) = seen_rx.recv().await.unwrap();
+    assert_eq!(&received[..], body);
+    assert_eq!(headers["x-stealthbridge-event"], "webhook.test");
+    assert_eq!(headers["x-stealthbridge-delivery"], event_id.to_string());
+    let mut expected = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    expected.update(b"1800000000.");
+    expected.update(body);
+    assert_eq!(
+        headers["x-stealthbridge-signature"],
+        format!(
+            "t=1800000000,v1={}",
+            hex::encode(expected.finalize().into_bytes())
+        )
+    );
+
+    // Test event through the API: attempted and recorded with its outcome.
+    let test = json!({"organization_id":org,"id":hook});
+    assert_eq!(
+        api.ops(
+            Method::POST,
+            (
+                "stealthbridge-business-webhooks-v1",
+                "/v1/business/webhooks/test"
+            ),
+            &viewer,
+            test.clone()
+        )
+        .await
+        .status(),
+        403
+    );
+    let res = api
+        .ops(
+            Method::POST,
+            (
+                "stealthbridge-business-webhooks-v1",
+                "/v1/business/webhooks/test",
+            ),
+            &owner,
+            test,
+        )
+        .await;
+    assert_eq!(res.status(), 200);
+    let tested: Value = res.json().await.unwrap();
+    assert_eq!(tested["recorded"], true);
+    assert_eq!(tested["delivery"]["event_type"], "webhook.test");
+    assert_eq!(tested["delivery"]["status"], "failed");
+    assert_eq!(tested["delivery"]["failure"], "dns");
+
+    // A subscribed team event is dispatched; an unsubscribed one is not.
+    let promote = json!({"action":"change_role","account_address":member,"role":"approver"});
+    assert_eq!(api.change(org, &owner, promote).await.status(), 200);
+    let remove = json!({"action":"remove","account_address":viewer});
+    assert_eq!(api.change(org, &owner, remove).await.status(), 200);
+
+    let deliveries = (
+        "stealthbridge-business-webhooks-v1",
+        "/v1/business/webhooks/deliveries",
+    );
+    let q = format!("?organization_id={org}&webhook_id={hook}");
+    let res = api.ops_get(deliveries, &q, &owner).await;
+    assert_eq!(res.status(), 200);
+    let history: Value = res.json().await.unwrap();
+    assert_eq!(history["deliveries_available"], true);
+    let types: Vec<&str> = history["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["event_type"].as_str().unwrap())
+        .collect();
+    assert_eq!(types.len(), 2, "{types:?}");
+    assert!(types.contains(&"webhook.test"));
+    assert!(types.contains(&"team.member_role_changed"));
+    assert!(!types.contains(&"team.member_removed"));
+
+    // An endpoint whose stored hash no longer matches (saved before
+    // derivation, or the bridge secret changed) is not signed with a stale key.
+    sqlx::query("UPDATE business_webhooks SET secret_sha256=$3 WHERE organization_id=$1 AND id=$2")
+        .bind(org)
+        .bind(hook)
+        .bind("0".repeat(64))
+        .execute(&api.db)
+        .await
+        .unwrap();
+    let res = api
+        .ops(
+            Method::POST,
+            (
+                "stealthbridge-business-webhooks-v1",
+                "/v1/business/webhooks/test",
+            ),
+            &owner,
+            json!({"organization_id":org,"id":hook}),
+        )
+        .await;
+    assert_eq!(
+        res.json::<Value>().await.unwrap()["delivery"]["failure"],
+        "secret_rotated"
+    );
+
+    // Deleting the endpoint removes its history.
+    let res = api
+        .ops(
+            Method::DELETE,
+            HOOKS,
+            &owner,
+            json!({"organization_id":org,"id":hook}),
+        )
+        .await;
+    assert_eq!(res.status(), 200);
+    let left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM business_webhook_deliveries WHERE organization_id=$1",
+    )
+    .bind(org)
+    .fetch_one(&api.db)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+}
