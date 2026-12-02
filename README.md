@@ -10,7 +10,7 @@
 
 ![Rust](https://img.shields.io/badge/Rust-Axum%200.8%20·%20SQLx%200.8-0f1c24)
 ![Network: Stellar Testnet](https://img.shields.io/badge/network-Stellar%20Testnet-0d7867)
-![License: MIT](https://img.shields.io/badge/license-MIT-0f1c24)
+![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-0f1c24)
 
 </div>
 
@@ -39,7 +39,7 @@
 
 ## What this is
 
-StealthBridge is open-source financial infrastructure on Stellar for private cross-border stablecoin payments. Individuals and businesses send USDC and EURC without exposing who paid whom or how much on the public ledger, using zero-knowledge proofs and passkey smart accounts.
+StealthBridge is open-source financial infrastructure on Stellar being built for privacy-preserving cross-border stablecoin payments for individuals, businesses and fintech providers. This Rust/Axum service supplies account identity, organization permissions, persistence, public-chain observation and provider-facing server capabilities for the shared payment platform.
 
 Private payments are proven and submitted on the customer's device through the [SDK](https://github.com/stealthbridge-labs/stealthbridge-sdk). This Rust service (Axum, SQLx, PostgreSQL) holds only what must live on a server:
 
@@ -63,13 +63,14 @@ Private payments are proven and submitted on the customer's device through the [
 | Area | Status |
 | --- | --- |
 | Health, readiness, per-feature readiness, Testnet ledger, transaction status, recipient checks | **Live** |
-| Profiles, organisations, team, invitations, business registration, saved recipients | **Live** (some behind flags; tables need migrations applied) |
+| Profiles, organizations, team, invitations and business registration | **Available** where enabled by deployment configuration and database schema |
+| Saved recipients/beneficiaries | Feature-gated; check live feature readiness before relying on it |
 | Fee relay for OpenZeppelin passkey accounts, allowing the four pinned Testnet pools | **Deployed**, used from Phase 1b |
-| `private_payments` | **`"testnet"`**: the Personal shielded-pool rail may run on Testnet; mainnet is refused |
+| `private_payments` | Feature readiness may report **`"testnet"`** for the client-side Personal rail; the backend does not submit customer private payments |
 | Event archive (indexer) | Phase 1, needs a persistent host |
 | Maker-checker approvals over private sends | Phase 2 |
 
-Production right now: `/ready` reports **`database: "schema-behind"`** (HTTP 503) because migrations in this repository have not yet been applied to the production database. That is deliberate and true; see [Readiness](#readiness).
+**Live deployment check (2026-12-02):** `/ready` returned `status: "ready"`, `stellar_rpc: "connected"`, `database: "connected"`, and `payments: "disabled"`. `/v1/diagnostics/features` reported `private_payments: "testnet"`, `relay: "configured"`, and `account_beneficiaries: "disabled"`. These are observations at the time checked, not a promise that every payment workflow is available. Service readiness confirms dependencies and schema, while `payments: "disabled"` means this backend does not execute customer payments. Recheck the live endpoints for current state.
 
 ## Try the live API
 
@@ -261,17 +262,13 @@ Pushes to `main` deploy to Vercel as one serverless function (`vercel.json` rewr
 
 ## Roadmap
 
-See [ROADMAP.md](ROADMAP.md):
-- **Phase 1:** event archive beyond the RPC window; recipients for shielded addresses.
-- **Phase 1b:** relay for passkey onboarding.
-- **Phase 2:** maker-checker approvals over private sends, auditor disclosure.
-- **Phase 3:** fintech API credentials and webhooks.
+See [ROADMAP.md](ROADMAP.md) for the detailed backend delivery plan: Personal payment observation and reconciliation; passkey relay constraints; business maker-checker and batch lifecycle; provider payment APIs, credentials and signed outbound webhooks; partner cash-out integration; and Mainnet release prerequisites.
 
 ## Contributing, security, license
 
 - [CONTRIBUTING.md](CONTRIBUTING.md): checks and rules.
 - [SECURITY.md](SECURITY.md): report vulnerabilities privately through GitHub security advisories.
 - [Code of Conduct](CODE_OF_CONDUCT.md).
-- MIT [license](LICENSE).
+- [Apache-2.0 license](LICENSE).
 
 Related: [Frontend](https://github.com/stealthbridge-labs/stealthbridge-frontend) · [SDK](https://github.com/stealthbridge-labs/stealthbridge-sdk) · [Contracts](https://github.com/stealthbridge-labs/stealthbridge-contracts) · [Organisation](https://github.com/stealthbridge-labs)
