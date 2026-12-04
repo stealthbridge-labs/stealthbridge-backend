@@ -190,11 +190,40 @@ impl From<sqlx::Error> for CreateError {
         Self::Database(e)
     }
 }
+/// Status a self-service organisation starts in, by the configured network.
+///
+/// Audit H-5 relaxation is Testnet-only: on Testnet a new organisation starts
+/// `active` (test keys, no value behind them); on any other network it starts
+/// `pending` until an operator verifies it. This binary only serves Testnet
+/// today (its RPC must identify as Testnet), so an unset
+/// `STEALTHBRIDGE_NETWORK` means Testnet; any other value is treated as a
+/// non-Testnet deployment and fails closed to `pending`.
+pub(crate) fn initial_organization_status(network: Option<&str>) -> &'static str {
+    match network.map(str::trim) {
+        None | Some("") | Some("testnet") => "active",
+        Some(_) => "pending",
+    }
+}
+
+fn configured_initial_status() -> &'static str {
+    initial_organization_status(std::env::var("STEALTHBRIDGE_NETWORK").ok().as_deref())
+}
+
 async fn create_pending(
     pool: &PgPool,
     account: &str,
     id: Uuid,
     display_name: &str,
+) -> Result<PendingBusiness, CreateError> {
+    create_with_status(pool, account, id, display_name, configured_initial_status()).await
+}
+
+async fn create_with_status(
+    pool: &PgPool,
+    account: &str,
+    id: Uuid,
+    display_name: &str,
+    status: &'static str,
 ) -> Result<PendingBusiness, CreateError> {
     let mut transaction = pool.begin().await?;
     // Serializes creations from the SAME wallet, including concurrent
@@ -224,9 +253,10 @@ async fn create_pending(
     if number >= MAX_OWNED {
         return Err(CreateError::Limit);
     }
-    sqlx::query("INSERT INTO organizations(id,display_name,status) VALUES($1,$2,'active')")
+    sqlx::query("INSERT INTO organizations(id,display_name,status) VALUES($1,$2,$3)")
         .bind(id)
         .bind(display_name)
+        .bind(status)
         .execute(&mut *transaction)
         .await?;
     sqlx::query(
@@ -240,7 +270,7 @@ async fn create_pending(
     Ok(PendingBusiness {
         id,
         display_name: display_name.to_string(),
-        status: "active".into(),
+        status: status.into(),
         role: "owner",
     })
 }
@@ -345,6 +375,67 @@ mod tests {
             verify_request(&headers, Some(secret), "POST", &nonce, &digest, now + 31).is_none()
         );
         assert!(verify_request(&headers, None, "POST", &nonce, &digest, now).is_none());
+    }
+    #[test]
+    fn only_testnet_starts_self_service_organisations_active() {
+        // H-5 is relaxed for Testnet only; every other network fails closed.
+        assert_eq!(initial_organization_status(None), "active");
+        assert_eq!(initial_organization_status(Some("")), "active");
+        assert_eq!(initial_organization_status(Some("testnet")), "active");
+        for other in ["mainnet", "public", "futurenet", "Testnet", "test net"] {
+            assert_eq!(
+                initial_organization_status(Some(other)),
+                "pending",
+                "{other}"
+            );
+        }
+    }
+    #[tokio::test]
+    async fn non_testnet_organisations_are_stored_pending_until_verified() {
+        let url = std::env::var("DATABASE_URL").expect("CI PostgreSQL");
+        let pool = PgPool::connect(&url).await.expect("CI db");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("schema");
+        let owner = stellar_strkey::ed25519::PublicKey(
+            *Uuid::new_v4()
+                .as_bytes()
+                .repeat(2)
+                .first_chunk::<32>()
+                .unwrap(),
+        )
+        .to_string();
+        let pending = Uuid::new_v4();
+        let record = create_with_status(
+            &pool,
+            &owner,
+            pending,
+            "CI ONLY MAINNET PENDING",
+            initial_organization_status(Some("mainnet")),
+        )
+        .await
+        .expect("create");
+        assert_eq!(record.status, "pending");
+        let active = Uuid::new_v4();
+        let record = create_with_status(
+            &pool,
+            &owner,
+            active,
+            "CI ONLY TESTNET ACTIVE",
+            initial_organization_status(Some("testnet")),
+        )
+        .await
+        .expect("create");
+        assert_eq!(record.status, "active");
+        for (id, want) in [(pending, "pending"), (active, "active")] {
+            let stored: String = sqlx::query_scalar("SELECT status FROM organizations WHERE id=$1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("row");
+            assert_eq!(stored, want);
+        }
     }
     #[tokio::test]
     async fn self_service_organisations_are_active_capped_replay_safe_and_unverified() {
