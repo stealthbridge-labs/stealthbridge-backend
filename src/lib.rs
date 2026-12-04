@@ -3,6 +3,7 @@ pub mod account_beneficiaries;
 pub mod account_directory;
 pub mod account_operations;
 pub mod account_profile;
+pub mod account_sessions;
 pub mod authz;
 pub(crate) mod b64;
 pub mod business_onboarding;

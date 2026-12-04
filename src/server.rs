@@ -1104,6 +1104,12 @@ pub fn router(state: AppState) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(512)),
         )
         .route(
+            crate::account_sessions::PATH,
+            get(crate::account_sessions::list_sessions)
+                .post(crate::account_sessions::session_action)
+                .layer(axum::extract::DefaultBodyLimit::max(512)),
+        )
+        .route(
             "/v1/account/profile",
             get(crate::account_profile::get_profile)
                 .patch(crate::account_profile::patch_profile)
