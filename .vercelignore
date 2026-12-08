@@ -1,0 +1,2 @@
+# Not part of the API deployment: the history service runs on its own host (indexer/DEPLOY.md).
+indexer/

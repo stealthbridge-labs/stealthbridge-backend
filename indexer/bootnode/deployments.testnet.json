@@ -1,0 +1,97 @@
+{
+  "network": "testnet",
+  "kdf_domain": "Nethermind",
+  "deployer": "GDX6X7DZQGIAGP6MWUK24BRQFDNQCP6E4FCJ4M6K3OCTNQM3EMWLQGPH",
+  "admin": "GDF4BXPQY5N4BEO24UIHM4NVB62MW7HDWH7SVHKLVZAMLP5IIHCFQORC",
+  "asp_membership": "CC26UWXBC4R4BY6ZYVR4AEMO7B3GFFNACTP4INEFBYY6VBLHC6C5Z2IB",
+  "added_asp_memberships": [],
+  "asp_non_membership": "CBXH44FMBAFG2BDW45PPGNSHDROBB3TBXHIP76VJRM6EOS5RMGPCBERJ",
+  "asp_membership_wasm_hash": "200de644766c89997722af58e4aa7aec8ccdd2b3f8416aedd22179c280f2cf2c",
+  "asp_non_membership_wasm_hash": "eefb615178e50dc55931fa4d1bf51bc3ea42176fcca80492f302d2695c91e9cc",
+  "verifiers": {
+    "B": "CAVJXXERGEV7NB2YHCY4JOGMS4XRLTCHMTS4AZ2FRKYGYRDFMPDDK3QN",
+    "B_gvk_T": "CAD62LCTZTK7ASWO3EIP6QPWUDOMZ257UCHCJUTILGWJGEIUW4PJPGVA",
+    "B_gvk_V": "CCPJXGH6QF2BN4J6HJ5NIEFWLIFTXHVR6NEAD3SQLC2HD54MXDMT7WDW"
+  },
+  "public_key_registry": "CCBS7EWK4FVHAZ6FFYDHCPCWCWQCXANQFCACVI4R5357KY6NQNWR4EXS",
+  "public_key_registry_verifier": "CDZ42C6UM3H3VKUOHQ5M3GDM65YQYBAQQDPIZPS7NQSBNEXM6QBTKYDT",
+  "public_key_registry_verifier_wasm_hash": "2ba5b3f6ffb544cb5b3fcb10812fb285d5027e288c595d5b6840e9b8279ccb20",
+  "pools": [
+    {
+      "poolContractId": "CCVQ542UHTVJ7IMRH4A4X5IPPY5FTOHONQLFXBKRAOTSQBIIBW7RR3ZI",
+      "tokenContractId": "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+      "deploymentLedger": 6008353,
+      "enabled": true,
+      "policyFlags": [
+        "blocklist"
+      ],
+      "asset": {
+        "kind": "native"
+      }
+    },
+    {
+      "poolContractId": "CAVKVIEFOC4B3AZA5MSU4MJH2V7ULR2BDUJSVKHK7V34YSAOTWH7TOOE",
+      "tokenContractId": "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+      "deploymentLedger": 6008354,
+      "enabled": true,
+      "policyFlags": [
+        "blocklist"
+      ],
+      "asset": {
+        "kind": "native"
+      },
+      "gvkMode": "traceable",
+      "gvkAuthorityPubKey": {
+        "x": "0x1d4bec5dd168994372d7ff9443c23c8ac3fda4deaf5397799ab2b22fb14d69bf",
+        "y": "0x1227c96e8d46d17a581035707fa89b0f695ff6f3d451ec57b3c223395996913f"
+      }
+    },
+    {
+      "poolContractId": "CA4S52TVEJPR22FQ7YOMFJGPSHDZA45CI5A6RFODWZZFGQM7MXATP6VP",
+      "tokenContractId": "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+      "deploymentLedger": 6008355,
+      "enabled": true,
+      "policyFlags": [
+        "blocklist"
+      ],
+      "asset": {
+        "kind": "native"
+      },
+      "gvkMode": "viewOnly",
+      "gvkAuthorityPubKey": {
+        "x": "0x1d4bec5dd168994372d7ff9443c23c8ac3fda4deaf5397799ab2b22fb14d69bf",
+        "y": "0x1227c96e8d46d17a581035707fa89b0f695ff6f3d451ec57b3c223395996913f"
+      }
+    },
+    {
+      "poolContractId": "CC3ON5MXB3BC6GIOUG55XKGZWOI6J7D62FROSO7ELUNPP6R2AQMJHLXZ",
+      "tokenContractId": "CCUUDM434BMZMYWYDITHFXHDMIVTGGD6T2I5UKNX5BSLXLW7HVR4MCGZ",
+      "deploymentLedger": 6008356,
+      "enabled": true,
+      "policyFlags": [
+        "blocklist"
+      ],
+      "asset": {
+        "kind": "classic",
+        "code": "EURC",
+        "issuer": "GB3Q6QDZYTHWT7E5PVS3W7FUT5GVAFC5KSZFFLPU25GO7VTC3NM2ZTVO"
+      }
+    },
+    {
+      "poolContractId": "CAUNYGM7IKHPSSORJ2Z5WJMN27PWDTCXVLOWJIS4PVS7UXX3CF27O2QC",
+      "tokenContractId": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+      "deploymentLedger": 6092041,
+      "enabled": true,
+      "policyFlags": [
+        "blocklist"
+      ],
+      "asset": {
+        "kind": "classic",
+        "code": "USDC",
+        "issuer": "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5"
+      }
+    }
+  ],
+  "rpcUrl": "https://soroban-testnet.stellar.org/",
+  "networkPassphrase": "Test SDF Network ; September 2015"
+}

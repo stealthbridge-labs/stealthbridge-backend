@@ -1,0 +1,17 @@
+{
+  "name": "@stealthbridge/lake-rpc",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Read-only getEvents over the public Stellar ledger data lake, as the SPP bootnode's backfill source",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test/*.test.mjs",
+    "compare:live": "node test/live-compare.mjs"
+  },
+  "dependencies": {
+    "@stellar/stellar-sdk": "17.4.0"
+  }
+}

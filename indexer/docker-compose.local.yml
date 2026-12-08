@@ -1,0 +1,15 @@
+# Local run without TLS (upstream allows plain HTTP only in dev mode).
+services:
+  postgres:
+    environment:
+      POSTGRES_PASSWORD: local_only
+  bootnode:
+    environment:
+      DATABASE_URL: postgres://bootnode:local_only@postgres:5432/bootnode
+      BOOTNODE_BIND: 0.0.0.0:8080
+      BOOTNODE_DEV: "true"
+      BOOTNODE_INSECURE_HTTP: "true"
+      BOOTNODE_DOMAIN: ""
+      BOOTNODE_ACME_EMAIL: ""
+    ports: !override
+      - "127.0.0.1:8080:8080"

@@ -1,0 +1,55 @@
+# StealthBridge history service (Testnet): upstream's SPP bootnode, fed by
+# lake-rpc so it can archive events older than the public RPC keeps.
+#
+#   BOOTNODE_DOMAIN=history.example.org BOOTNODE_ACME_EMAIL=ops@example.org \
+#   POSTGRES_PASSWORD=$(openssl rand -hex 24) docker compose up -d --build
+#
+# Local test without TLS: add -f docker-compose.local.yml (http://127.0.0.1:8080).
+# Public chain data only. No keys or user data live here.
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: bootnode
+      POSTGRES_DB: bootnode
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}  # required: postgres refuses to start without one
+    volumes:
+      - pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bootnode -d bootnode"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  lake-rpc:
+    build: ./lake-rpc
+    restart: unless-stopped
+    environment:
+      RPC_URL: https://soroban-testnet.stellar.org
+      LAKE_URL: https://aws-public-blockchain.s3.us-east-2.amazonaws.com/v1.1/stellar/ledgers/testnet/2025-12-18
+      # Oldest ledger served: at or before the earliest pool/ASP deployment (6008353).
+      LAKE_FLOOR: "6008000"
+
+  bootnode:
+    build: ./bootnode
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+      lake-rpc: { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgres://bootnode:${POSTGRES_PASSWORD}@postgres:5432/bootnode
+      BOOTNODE_UPSTREAM_RPC_URL: http://lake-rpc:8000
+      BOOTNODE_BIND: 0.0.0.0:443
+      BOOTNODE_DOMAIN: ${BOOTNODE_DOMAIN:-}  # required for HTTPS: the bootnode refuses to start without it
+      BOOTNODE_ACME_EMAIL: ${BOOTNODE_ACME_EMAIL:-}
+      BOOTNODE_ACME_CACHE_DIR: /acme-cache
+      BOOTNODE_OTEL_ENABLED: "false"
+    ports:
+      - "443:443"
+    volumes:
+      - acme:/acme-cache
+
+volumes:
+  pg:
+  acme:
