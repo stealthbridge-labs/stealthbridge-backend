@@ -307,6 +307,10 @@ impl AppState {
         }
     }
 
+    pub(crate) fn http(&self) -> &Client {
+        &self.http
+    }
+
     pub(crate) async fn rpc(&self, method: &str) -> Result<Value, ()> {
         self.rpc_with_params(method, None).await
     }
@@ -1122,6 +1126,21 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/wallet/classic-recipient/{address}",
             get(public_classic_recipient_presence),
+        )
+        .route(
+            crate::private_relay::LEASE_PATH,
+            axum::routing::post(crate::private_relay::lease)
+                .layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            crate::private_relay::SIGN_PATH,
+            axum::routing::post(crate::private_relay::sign)
+                .layer(axum::extract::DefaultBodyLimit::max(131_072)),
+        )
+        .route(
+            crate::private_relay::RELEASE_PATH,
+            axum::routing::post(crate::private_relay::release)
+                .layer(axum::extract::DefaultBodyLimit::max(1024)),
         )
         .route(
             crate::oz_relay::PATH,

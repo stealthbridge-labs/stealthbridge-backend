@@ -402,7 +402,7 @@ pub fn classify(
 }
 
 /// `ext_amount` (I256) from a pool `ExtData` value, if it fits an i128.
-fn ext_amount_of(ext_data: &ScVal) -> Option<i128> {
+pub(crate) fn ext_amount_of(ext_data: &ScVal) -> Option<i128> {
     let ScVal::Map(Some(map)) = ext_data else {
         return None;
     };

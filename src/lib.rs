@@ -11,6 +11,7 @@ pub mod feature_readiness;
 pub mod org_auth;
 pub mod organization_team;
 pub mod oz_relay;
+pub mod private_relay;
 pub mod relayer;
 pub mod server;
 pub mod team_invites;
