@@ -22,7 +22,7 @@ hmac = "0.12"
 sha2 = "0.10"
 hex = "0.4"
 regex = "1"
-stellar-strkey = "=1.0.0"
+stellar-strkey = "=1.0.1"
 stellar-xdr = { version = "=30.0.0", default-features = false, features = ["std"] }
 ed25519-dalek = { version = "2.1", default-features = false, features = ["std"] }
 p256 = { version = "0.13.2", features = ["ecdsa"] }
