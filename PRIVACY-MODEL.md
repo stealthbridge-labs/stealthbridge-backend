@@ -57,4 +57,15 @@ The relay takes an anonymous token instead of the signed-in session, so that we 
 
 The public can link a passkey account to its recovery wallet in any case: both are in the deployment on Stellar.
 
+## What the ledger shows about the relay's own accounts
+
+A hidden-sender payment is submitted by one of four channel accounts. They are the same four for everyone, so:
+
+- **The channels are recognisable.** The public can tell that a payment went through StealthBridge's relay, when, and through which channel. Not who asked for it.
+- **Their funding points to the operator, not to users.** On Testnet a channel is created by Friendbot. When it runs low, a throwaway account, also funded by Friendbot, is merged into it. That merge pattern links the channels to each other and to one operator. No user account ever pays a channel.
+- **A hidden payment right after a public step is guessable.** If you add funds and a channel submits a payment seconds later, the timing suggests the two belong together. With few users this is strong.
+- **A withdrawal still names the account that receives it**, and the amount.
+
+**How it is checked.** The app's live wallet check (frontend `scripts/wallets/live-run.mjs`, run from `live-browser-check.yml` with `flow=wallets`) sends and withdraws with "Hide my address" on, then asks Horizon for each transaction: who submitted it, who paid its fee, who created that account and who has ever paid it. The check fails if any of them is one of the test users.
+
 The planned event indexer will store only public pool events. It cannot decrypt notes.
