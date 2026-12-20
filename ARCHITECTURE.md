@@ -61,7 +61,7 @@ Also: `GET /v1/relay/private/status` (public), `POST /v1/relay/private/top-up` (
 
 ## Fee relay (`src/oz_relay.rs`)
 
-Pays fees for an OpenZeppelin `stellar-accounts` passkey account and nothing else: account deployment from the pinned WASM, and pool `transact` on the four locked Testnet pools with exactly the authorisation tree the pool demands. It never has admin rights and never signs for users; their passkey signs the authorisation entries. Testnet (and an opt-in local network) only. A customer wallet may not be the sender of an in-pool transfer or withdrawal (`POOL_SENDER_LINKABLE`).
+Pays fees for a `personal-passkey-v1` account (OpenZeppelin `stellar-accounts`) and nothing else: its deployment from the pinned WASM, and its deposits into the three locked Testnet pools with exactly the authorisation tree the pool demands. It never has admin rights and never signs for users; their passkey signs the authorisation entries. Testnet (and an opt-in local network) only. A customer wallet may not be the sender of an in-pool transfer or withdrawal (`POOL_SENDER_LINKABLE`).
 
 ## Hidden-sender relay (`src/private_relay.rs`)
 
