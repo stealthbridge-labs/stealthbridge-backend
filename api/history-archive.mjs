@@ -1,9 +1,10 @@
 // /v1/history/archive: one bounded archive run (Vercel Cron daily, GitHub
 // Actions hourly). Requires `Authorization: Bearer $CRON_SECRET`.
 import { timingSafeEqual } from "node:crypto";
-import { LAKE_URL, RPC_URLS, TESTNET } from "./_history/config.mjs";
+import { LAKE_URL, POOLS, RPC_URLS, TESTNET } from "./_history/config.mjs";
 import { json } from "./_history/protocol.mjs";
 import { createNeonStore } from "./_history/store-neon.mjs";
+import { classifyPoolTransactions } from "./_history/pool-size.mjs";
 import { createLakeSource, createRpcSource, runArchive } from "./_history/archiver.mjs";
 
 export function authorized(header, secret) {
@@ -20,6 +21,7 @@ async function handle(request) {
   let store;
   try { store = createNeonStore({ databaseUrl: process.env.DATABASE_URL, key: TESTNET.key }); }
   catch { return json(503, { code: "DATABASE_NOT_CONFIGURED" }); }
+  const started = Date.now();
   try {
     const result = await runArchive({
       store,
@@ -28,6 +30,8 @@ async function handle(request) {
       contractIds: TESTNET.contractIds,
       startLedger: TESTNET.startLedger,
     });
+    // Counting deposits never fails an archive pass: the next one continues it.
+    result.poolTransactionsCounted = await classifyPoolTransactions({ store, pools: POOLS, deadline: started + 250_000 }).catch(() => null);
     return json(result.stopped === "error" || result.stopped === "gap" ? 500 : 200, result);
   } catch (e) {
     // Schema not applied yet, or the database is unreachable.

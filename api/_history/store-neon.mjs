@@ -54,6 +54,33 @@ export function createNeonStore({ databaseUrl, key }) {
         [JSON.stringify(events)]);
       return rows.length;
     },
+    /** Pool transactions in the archive that nobody has looked up yet, oldest first. */
+    async unclassified(pools, limit) {
+      const rows = await q(
+        `SELECT e.contract_id, e.event->>'txHash' AS tx_hash FROM history_archive_events e
+         WHERE e.contract_id = ANY($1::text[]) AND NOT EXISTS (
+           SELECT 1 FROM history_pool_transactions t WHERE t.contract_id = e.contract_id AND t.tx_hash = e.event->>'txHash')
+         GROUP BY 1, 2 ORDER BY min(e.id) LIMIT $2::integer`,
+        [pools, limit]);
+      return rows.map((r) => ({ contractId: r.contract_id, txHash: r.tx_hash }));
+    },
+    async saveClassified(rows) {
+      await q(
+        `INSERT INTO history_pool_transactions (contract_id, tx_hash, is_deposit)
+         SELECT r->>'contractId', r->>'txHash', (r->>'isDeposit')::boolean FROM jsonb_array_elements($1::jsonb) AS r
+         ON CONFLICT DO NOTHING`,
+        [JSON.stringify(rows)]);
+    },
+    async poolCounts(pools) {
+      const rows = await q(
+        `SELECT e.contract_id, count(DISTINCT e.tx) FILTER (WHERE t.is_deposit)::integer AS deposits,
+                count(DISTINCT e.tx) FILTER (WHERE t.tx_hash IS NULL)::integer AS waiting
+         FROM (SELECT contract_id, event->>'txHash' AS tx FROM history_archive_events WHERE contract_id = ANY($1::text[]) GROUP BY 1, 2) e
+         LEFT JOIN history_pool_transactions t ON t.contract_id = e.contract_id AND t.tx_hash = e.tx
+         GROUP BY 1`,
+        [pools]);
+      return rows.map((r) => ({ contractId: r.contract_id, deposits: r.deposits, waiting: r.waiting }));
+    },
     /** Advances the checkpoint; concurrent runs each cover a contiguous range from a valid checkpoint, so the maximum stays gapless. */
     async advance({ archivedThrough, rpcOldest, rpcLatest, ready }) {
       await q(

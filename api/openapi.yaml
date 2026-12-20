@@ -241,6 +241,17 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/HistoryHealth"}
+  /v1/history/pools:
+    get:
+      operationId: historyPools
+      summary: How many deposits each private pool has, from public chain data; no accounts or amounts
+      responses:
+        "200":
+          description: Deposits per pool, cached for five minutes
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/PoolSizes"}
+        "503": {$ref: "#/components/responses/ApiError"}
   /v1/relay/private/status:
     get:
       operationId: privateRelayStatus
@@ -362,6 +373,20 @@ components:
         archivedTip: {type: [integer, "null"], description: Every followed event up to this ledger is archived}
         rpcOldest: {type: [integer, "null"]}
         lagLedgers: {type: [integer, "null"]}
+    PoolSizes:
+      type: object
+      required: [asOf, pools]
+      properties:
+        asOf: {type: string, format: date-time}
+        pools:
+          type: array
+          items:
+            type: object
+            required: [contractId, deposits, complete]
+            properties:
+              contractId: {type: string}
+              deposits: {type: integer, minimum: 0}
+              complete: {type: boolean, description: False while newer pool transactions wait to be counted}
     ClientErrorReport:
       type: object
       additionalProperties: false
