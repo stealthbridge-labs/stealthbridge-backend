@@ -60,8 +60,11 @@ pub const PRIVATE_POOLS: [&str; 3] = [
     "CC3ON5MXB3BC6GIOUG55XKGZWOI6J7D62FROSO7ELUNPP6R2AQMJHLXZ",
     "CAUNYGM7IKHPSSORJ2Z5WJMN27PWDTCXVLOWJIS4PVS7UXX3CF27O2QC",
 ];
-/// Most a relayed transaction may pay (2 XLM).
-pub const MAX_FEE: u32 = 20_000_000;
+/// Most a relayed transaction may declare (10 XLM). What it is charged is far
+/// less: upstream's client declares a rent margin the network refunds, and
+/// after a quiet spell declares up to 7 XLM, which a 2 XLM cap refused.
+/// `max_declared_fee` is the tighter limit for each transaction.
+pub const MAX_FEE: u32 = 100_000_000;
 pub const LEASE_SECS: i64 = 300;
 /// Transactions one relay token may have signed: the payment and its rebuilds.
 pub const MAX_PER_LEASE: i64 = 4;
@@ -248,11 +251,13 @@ fn max_declared_fee(min_resource_fee: i64, footprint: &stellar_xdr::LedgerFootpr
     MAX_INCLUSION_FEE + min_resource_fee + min_resource_fee / 5 + 3 * rent_margin
 }
 
-/// Asks Stellar whether the unsigned `tx` would succeed, and for what fee,
-/// before anything is signed or counted. RPC checks neither the signature nor
+/// Asks Stellar whether the unsigned `tx` would succeed, before anything is
+/// signed or counted. Returns what it would cost, in stroops, which is what the
+/// budget counts: counting the declared fee let a few accounts use up the day's
+/// budget with transactions that cost a fraction of it, or were never sent. RPC checks neither the signature nor
 /// the sequence number. A failure is asked again for about a ledger: the node
 /// that answers may be behind the one the client built the proof against.
-async fn simulate(state: &AppState, tx: &stellar_xdr::Transaction) -> Result<(), Refusal> {
+async fn simulate(state: &AppState, tx: &stellar_xdr::Transaction) -> Result<i64, Refusal> {
     const UNAVAILABLE: Refusal = ("RELAY_UNAVAILABLE", StatusCode::SERVICE_UNAVAILABLE);
     let envelope = crate::oz_relay::envelope_b64(tx).ok_or(UNAVAILABLE)?;
     for attempt in 0..3 {
@@ -273,7 +278,7 @@ async fn simulate(state: &AppState, tx: &stellar_xdr::Transaction) -> Result<(),
         if i64::from(tx.fee) > max_declared_fee(min_fee.into(), &data.resources.footprint) {
             return Err(("FEE_TOO_HIGH", StatusCode::FORBIDDEN));
         }
-        return Ok(());
+        return Ok(i64::from(tx.fee).min(i64::from(min_fee) + MAX_INCLUSION_FEE));
     }
     // 403, not 422: the SDK reports it as refused, not as a relay outage.
     Err(("SIMULATION_REJECTED", StatusCode::FORBIDDEN))
@@ -936,15 +941,16 @@ pub async fn sign(State(state): State<Arc<AppState>>, headers: HeaderMap, body: 
             }
         }
         Ok(None) => {
-            if let Err((code, status)) = simulate(&state, &v1.tx).await {
-                return fail(code, status);
-            }
+            let fee = match simulate(&state, &v1.tx).await {
+                Ok(fee) => fee,
+                Err((code, status)) => return fail(code, status),
+            };
             let job = Job {
                 lease: &ctx.lease,
                 idempotency_key: &req.idempotency_key,
                 channel: &req.channel,
                 tx_hash: &hash,
-                fee: i64::from(v1.tx.fee),
+                fee,
                 lease_token: Some(&req.lease_token),
             };
             if let Err(code) = admit(&ctx.db, &job).await {

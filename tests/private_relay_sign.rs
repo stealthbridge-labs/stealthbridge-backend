@@ -236,6 +236,15 @@ async fn only_a_transaction_that_simulates_for_its_fee_is_signed_and_counted() {
     assert_eq!(ci.sign(1, FEE).await, (200, signed));
     assert_eq!(ci.simulations.load(Ordering::SeqCst), before);
     assert_eq!(ci.jobs().await, 1);
+
+    // A higher declared fee doesn't use up more of the budget than it would cost.
+    let (status, body) = ci.sign(2, 430_000).await;
+    assert_eq!(status, 200, "{body}");
+    let counted: i64 = sqlx::query_scalar("SELECT max(fee) FROM private_relay_jobs")
+        .fetch_one(&ci.db)
+        .await
+        .unwrap();
+    assert_eq!(counted, 380_000);
 }
 
 #[tokio::test]
