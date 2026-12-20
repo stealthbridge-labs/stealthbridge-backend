@@ -408,7 +408,7 @@ components:
         channelsBelowThreshold: {type: integer, description: Channels under the top-up threshold, including channels not yet created}
         lowBalanceThresholdXlm: {type: number}
         lowestChannelBalanceXlm: {type: [number, "null"]}
-        spentLast24hXlm: {type: number, description: Fees of relayed transactions signed in the last 24 hours}
+        spentLast24hXlm: {type: number, description: Fees declared by the transactions this relay signed in the last 24 hours}
         dailyBudgetXlm: {type: number}
         observedAtUnix: {type: integer}
     ErrorEnvelope:

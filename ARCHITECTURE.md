@@ -61,11 +61,11 @@ Also: `GET /v1/relay/private/status` (public), `POST /v1/relay/private/top-up` (
 
 ## Fee relay (`src/oz_relay.rs`)
 
-Pays fees for an OpenZeppelin `stellar-accounts` passkey account and nothing else: account deployment from the pinned WASM, and pool `transact` on the four locked Testnet pools with exactly the authorisation tree the pool demands. It never has admin rights and never signs for users; their passkey signs the authorisation entries. Testnet (and an opt-in local network) only. A customer wallet may not be the sender of an in-pool transfer or withdrawal (`POOL_SENDER_LINKABLE`).
+Pays fees for a `personal-passkey-v1` account (OpenZeppelin `stellar-accounts`) and nothing else: its deployment from the pinned WASM, and its deposits into the three locked Testnet pools with exactly the authorisation tree the pool demands. It never has admin rights and never signs for users; their passkey signs the authorisation entries. Testnet (and an opt-in local network) only. A customer wallet may not be the sender of an in-pool transfer or withdrawal (`POOL_SENDER_LINKABLE`).
 
 ## Hidden-sender relay (`src/private_relay.rs`)
 
-The pool makes every transaction's sender public. For private sends and withdrawals the device builds the transaction with one of our shared channel accounts as sender; this relay checks that it is exactly one `transact` on a locked pool and not a deposit, signs as that channel, and the device submits it. It never sees keys or private amounts.
+The pool makes every transaction's sender public. For private sends and withdrawals the device builds the transaction with one of our shared channel accounts as sender; this relay checks that it is exactly one `transact` on a locked pool and not a deposit, simulates it, refuses it if it would fail or declares far more than it would cost, signs as that channel, and the device submits it. Each relay has its own daily budget. It never sees keys or private amounts.
 
 ## Relay tokens (`src/relay_tokens.rs`)
 

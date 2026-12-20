@@ -65,7 +65,7 @@ Private payments are proven and submitted on the customer's device through the [
 | Health, readiness, per-feature readiness, Testnet ledger, transaction status, recipient checks | **Live** |
 | Profiles, organizations, team, invitations and business registration | **Available** where enabled by deployment configuration and database schema |
 | Saved recipients/beneficiaries | Feature-gated; check live feature readiness before relying on it |
-| Fee relay for OpenZeppelin passkey accounts, allowing the four pinned Testnet pools | **Deployed**, used from Phase 1b |
+| Fee relay for passkey accounts, allowing the three current Testnet pools | **Deployed**, used from Phase 1b |
 | `private_payments` | Feature readiness may report **`"testnet"`** for the client-side Personal rail; the backend does not submit customer private payments |
 | Event archive (indexer) | Phase 1, needs a persistent host |
 | Maker-checker approvals over private sends | Phase 2 |
@@ -103,7 +103,7 @@ Documented in [`api/openapi.yaml`](api/openapi.yaml) (mirrored by the SDK). Ever
 | `GET /v1/wallet/classic-recipient/{address}` | Does a `G…` or `M…` account exist on Testnet (never ownership or asset acceptance) |
 | `GET /v1/wallet/recipient/{address}` | Is a `C…` or `W…` contract instance live (never a smart-wallet or authority claim) |
 | `GET /v1/transactions/{hash}` | Transaction status, ledger and close time from RPC: the only source for "confirmed" |
-| `POST /v1/client-errors` | Privacy-safe client error report `{code, message, route, sdkVersion, appVersion, userAgentFamily?}`. Addresses and keys of every kind, `sbz1:` addresses, long hex, base64 blobs, seed-like word runs, URL queries and any number with a decimal point or 4+ digits are removed before storage; 20 per client per hour; rows deleted after 30 days. Stored in `client_error_reports`; there is no read endpoint (no operator auth exists beyond the metrics token), read it with SQL |
+| `POST /v1/client-errors` | Privacy-safe client error report `{code, message, route, sdkVersion, appVersion, userAgentFamily?}`. Addresses and keys of every kind, `sbz1:` addresses, long hex, base64 blobs, seed-like word runs, URL queries and any number with a decimal point, 4+ digits or a currency beside it are removed before storage; 20 per client per hour; rows deleted after 30 days. Stored in `client_error_reports`; there is no read endpoint (no operator auth exists beyond the metrics token), read it with SQL |
 | `GET /internal/metrics` | Prometheus metrics, `Authorization: Bearer <STEALTHBRIDGE_METRICS_TOKEN>` |
 
 ### Account (called by the frontend BFF, signed per request)
@@ -147,19 +147,21 @@ Each route has its own domain string (for example `stealthbridge-customer-profil
 
 ## The fee relay
 
-`POST /v1/account/smart-accounts/oz/relay` lets a passkey account act without holding XLM. It pays the network fee, and only for:
+`POST /v1/account/smart-accounts/oz/relay` lets a StealthBridge passkey account act without holding XLM. It pays the network fee, and only for:
 
-- deploying an OpenZeppelin `stellar-accounts` v0.8.0 account from the pinned WASM through the shared deployer; and
-- `transact` on one of the **four pool contracts pinned in the privacy lock**, with exactly the authorisation tree the pool requires: one nested SAC `transfer` from the wallet to the pool for a deposit, none otherwise.
+- deploying a `personal-passkey-v1` account: the pinned WASM with exactly the profile's constructor arguments, authorised by its recovery key; and
+- that account's deposit: `transact` on one of the **three current pools pinned in the privacy lock**, with the one nested SAC `transfer` from the account to the pool.
 
 It refuses everything else, including:
 
-- any other contract or function;
-- an unknown pool (`POOL_NOT_ALLOWED`);
+- any other contract or function: public token transfers, `execute`, `upgrade`, signer changes (the recovery wallet replaces a passkey and pays for it itself);
+- an unknown or older pool (`POOL_NOT_ALLOWED`) and any other account build (`DEPLOY_WASM_NOT_ALLOWED`);
 - a customer wallet as the sender of an in-pool transfer or withdrawal (`POOL_SENDER_LINKABLE`), because that would publicly link every private operation to one identity;
 - any network except Testnet.
 
-The customer's passkey signs the authorisation entries; the relayer only signs the envelope as fee payer. A database advisory lock serialises the relayer's sequence numbers. Fees are capped at 2 XLM per transaction.
+The customer's passkey signs the authorisation entries; the relayer only signs the envelope as fee payer. A database advisory lock serialises the relayer's sequence numbers. Fees are capped at 3.5 XLM per transaction.
+
+The hidden-sender relay (`/v1/relay/private/*`) signs a private send or withdrawal only after Stellar has simulated it successfully, and only if its declared fee is close to the simulated one (`SIMULATION_REJECTED`, `FEE_TOO_HIGH`); its cap is 10 XLM. The budget counts the simulated cost, not the declared fee, most of which the network refunds. Each relay has a daily budget of its own (`STEALTHBRIDGE_PRIVATE_RELAY_DAILY_BUDGET` each, 1,000 XLM by default).
 
 ## Readiness
 
