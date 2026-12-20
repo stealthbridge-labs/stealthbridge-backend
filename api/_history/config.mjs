@@ -28,6 +28,9 @@ export const TESTNET = (() => {
   return { ...c, key: deploymentKey(manifest.network, c), network: manifest.network };
 })();
 
+/** The private pools, for their deposit counts. */
+export const POOLS = manifest.pools.filter((p) => p.enabled).map((p) => p.poolContractId);
+
 import { parseRpcUrls } from "../../indexer/lake-rpc/lake.mjs";
 
 /** `STELLAR_RPC_URL` (shared with the Rust API): one URL or a comma-separated list, in order of preference. */

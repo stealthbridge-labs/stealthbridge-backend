@@ -12,6 +12,10 @@
     "api/history-archive.mjs": {
       "maxDuration": 300,
       "includeFiles": "{indexer/bootnode/deployments.testnet.json,indexer/lake-rpc/lake.mjs}"
+    },
+    "api/history-pools.mjs": {
+      "maxDuration": 15,
+      "includeFiles": "{indexer/bootnode/deployments.testnet.json,indexer/lake-rpc/lake.mjs}"
     }
   },
   "crons": [
@@ -36,6 +40,10 @@
     {
       "source": "/v1/history/health",
       "destination": "/api/history-health"
+    },
+    {
+      "source": "/v1/history/pools",
+      "destination": "/api/history-pools"
     },
     {
       "source": "/v1/history/archive",

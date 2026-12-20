@@ -22,6 +22,7 @@ class RuntimeControlTests(unittest.TestCase):
         history=[r for r in rewrites if r["source"].startswith("/v1/history")]
         self.assertEqual(history,[
             {"source":"/v1/history/health","destination":"/api/history-health"},
+            {"source":"/v1/history/pools","destination":"/api/history-pools"},
             {"source":"/v1/history/archive","destination":"/api/history-archive"},
             {"source":"/v1/history","destination":"/api/history"}])
         self.assertLess(rewrites.index(history[-1]),rewrites.index({"source":"/(.*)","destination":"/api/axum"}))
