@@ -17,7 +17,8 @@
 //! The relay signs only: one `transact` on a locked plain pool, sent by the
 //! leased channel, with `ext_amount <= 0` (never a deposit), source-account
 //! authorization for exactly that call and nothing nested, a capped fee, no
-//! memo, on Testnet. It holds no admin rights and never signs for a user's
+//! memo, on Testnet. Stellar must first simulate it successfully, for about the
+//! fee it declares. It holds no admin rights and never signs for a user's
 //! account. Callers are anonymous: rows name a lease or a spent relay token by
 //! its hash, never an account or IP, and are deleted after two days.
 
@@ -64,7 +65,7 @@ pub const MAX_FEE: u32 = 20_000_000;
 pub const LEASE_SECS: i64 = 300;
 /// Transactions one relay token may have signed: the payment and its rebuilds.
 pub const MAX_PER_LEASE: i64 = 4;
-/// Default daily budget across all users, in stroops (1,000 XLM).
+/// Default daily budget of each relay across all users, in stroops (1,000 XLM).
 pub const DEFAULT_DAILY_BUDGET: i64 = 10_000_000_000;
 const DEFAULT_CHANNELS: u32 = 4;
 /// Top a channel up below this balance (Testnet only), in stroops.
@@ -211,6 +212,73 @@ pub fn limits_ok(
     Ok(())
 }
 
+/// Inclusion fee allowed over the resource fee. Upstream's client bids 100
+/// stroops; this leaves room for a bid on a busy ledger.
+const MAX_INCLUSION_FEE: i64 = 100_000;
+
+/// The most a pool transaction may declare, from a fresh simulation of it.
+///
+/// Upstream's client (1f3b70d, `chain/tx_assemble.rs`) declares its own
+/// simulated fee plus a rent margin: 1.5 hours of rent, 1,500,000 stroops per
+/// contract code and 25,000 per persistent entry in the footprint. That margin
+/// is most of the fee: tx 54416032… declared 4,932,071 for about 282,000 and
+/// was charged 246,216 (the network refunds the rest), so a plain multiple of
+/// the simulated fee would refuse every payment.
+///
+/// The first payment after a quiet spell also pays the pool's rent. If someone
+/// else's payment lands between the client's simulation and ours, the rent is
+/// already paid and our figure is lower by all of it (f8c2e0dc… needed
+/// 7,655,419 after four quiet hours, the next payment 203,235). Two more margins
+/// cover that; another fifth covers small changes in the pool's state.
+fn max_declared_fee(min_resource_fee: i64, footprint: &stellar_xdr::LedgerFootprint) -> i64 {
+    let rent_margin: i64 = footprint
+        .read_only
+        .iter()
+        .chain(footprint.read_write.iter())
+        .map(|key| match key {
+            stellar_xdr::LedgerKey::ContractCode(_) => 1_500_000,
+            stellar_xdr::LedgerKey::ContractData(d)
+                if d.durability == stellar_xdr::ContractDataDurability::Persistent =>
+            {
+                25_000
+            }
+            _ => 0,
+        })
+        .sum();
+    MAX_INCLUSION_FEE + min_resource_fee + min_resource_fee / 5 + 3 * rent_margin
+}
+
+/// Asks Stellar whether the unsigned `tx` would succeed, and for what fee,
+/// before anything is signed or counted. RPC checks neither the signature nor
+/// the sequence number. A failure is asked again for about a ledger: the node
+/// that answers may be behind the one the client built the proof against.
+async fn simulate(state: &AppState, tx: &stellar_xdr::Transaction) -> Result<(), Refusal> {
+    const UNAVAILABLE: Refusal = ("RELAY_UNAVAILABLE", StatusCode::SERVICE_UNAVAILABLE);
+    let envelope = crate::oz_relay::envelope_b64(tx).ok_or(UNAVAILABLE)?;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+        let sim = state
+            .rpc_with_params(
+                "simulateTransaction",
+                Some(json!({ "transaction": envelope })),
+            )
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        if !sim["error"].is_null() || !sim["restorePreamble"].is_null() {
+            continue;
+        }
+        let (data, min_fee) = relayer::simulated_resources(&sim).map_err(|_| UNAVAILABLE)?;
+        if i64::from(tx.fee) > max_declared_fee(min_fee.into(), &data.resources.footprint) {
+            return Err(("FEE_TOO_HIGH", StatusCode::FORBIDDEN));
+        }
+        return Ok(());
+    }
+    // 403, not 422: the SDK reports it as refused, not as a relay outage.
+    Err(("SIMULATION_REJECTED", StatusCode::FORBIDDEN))
+}
+
 /// Retention: relay rows are only for limits and retries.
 async fn purge_jobs(db: &sqlx::PgPool) {
     let _ =
@@ -225,11 +293,95 @@ async fn purge_jobs(db: &sqlx::PgPool) {
     .await;
 }
 
+/// `channel` of the passkey account relay's rows; every other row is the
+/// hidden-sender relay's. Each relay has a daily budget of its own, so
+/// exhausting one leaves the other working.
+const ACCOUNT_RELAY: &str = "account-relay";
+
+type Refusal = (&'static str, StatusCode);
+
+/// One transaction a relay is about to pay for.
+struct Job<'a> {
+    lease: &'a str,
+    idempotency_key: &'a str,
+    channel: &'a str,
+    tx_hash: &'a str,
+    fee: i64,
+    /// The hidden-sender relay's lease, which must still be running.
+    lease_token: Option<&'a str>,
+}
+
+/// Checks the limits and records the job as one step: requests take turns on a
+/// lock per relay, so parallel ones can't all pass on the same remaining budget.
+async fn admit(db: &sqlx::PgPool, job: &Job<'_>) -> Result<(), &'static str> {
+    const UNAVAILABLE: &str = "RELAY_UNAVAILABLE";
+    let account_relay = job.channel == ACCOUNT_RELAY;
+    let mut tx = db.begin().await.map_err(|_| UNAVAILABLE)?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('stealthbridge-relay-budget'), $1)")
+        .bind(i32::from(account_relay))
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+    // The same request sent twice at once counts once.
+    let existing: Option<String> = sqlx::query_scalar(
+        "SELECT tx_hash FROM private_relay_jobs WHERE session_hash = $1 AND idempotency_key = $2",
+    )
+    .bind(job.lease)
+    .bind(job.idempotency_key)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| UNAVAILABLE)?;
+    match existing {
+        Some(hash) if hash == job.tx_hash => return Ok(()),
+        Some(_) => return Err("IDEMPOTENCY_CONFLICT"),
+        None => {}
+    }
+    let used = sqlx::query(
+        "SELECT count(*) FILTER (WHERE session_hash = $1) AS signed,
+                coalesce(sum(fee) FILTER (WHERE created_at > now() - interval '1 day'), 0)::bigint AS spent
+         FROM private_relay_jobs WHERE (channel = $2) = $3",
+    )
+    .bind(job.lease)
+    .bind(ACCOUNT_RELAY)
+    .bind(account_relay)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|_| UNAVAILABLE)?;
+    limits_ok(
+        used.get("signed"),
+        used.get("spent"),
+        job.fee,
+        daily_budget(),
+    )?;
+    // The lease is checked again: simulating took a moment.
+    let inserted = sqlx::query(
+        "INSERT INTO private_relay_jobs (session_hash, ip_hash, idempotency_key, channel, tx_hash, fee, status)
+         SELECT $1, '', $2, $3, $4, $5, 'signed'
+         WHERE $6::text IS NULL OR EXISTS (SELECT 1 FROM private_relay_leases
+           WHERE channel = $3 AND lease_token = $6 AND leased_until > now())",
+    )
+    .bind(job.lease)
+    .bind(job.idempotency_key)
+    .bind(job.channel)
+    .bind(job.tx_hash)
+    .bind(job.fee)
+    .bind(job.lease_token)
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| UNAVAILABLE)?;
+    if inserted.rows_affected() != 1 {
+        return Err("LEASE_INVALID");
+    }
+    tx.commit().await.map_err(|_| UNAVAILABLE)?;
+    purge_jobs(db).await;
+    Ok(())
+}
+
 /// Counts one fee-sponsored account-relay submission (deployment or deposit)
-/// against the same daily budget as the hidden-sender relay, and records it.
-/// Relay tokens already limit how often a person can ask. The row names the
-/// spent token only as a day-keyed HMAC. `Err` is the refusal code (HTTP 429)
-/// or `RELAY_UNAVAILABLE`.
+/// against the account relay's own daily budget, and records it. Relay tokens
+/// already limit how often a person can ask. The row names the spent token
+/// only as a day-keyed HMAC. `Err` is the refusal code (HTTP 429) or
+/// `RELAY_UNAVAILABLE`.
 pub async fn admit_account_relay(
     db: &sqlx::PgPool,
     secret: &[u8],
@@ -237,27 +389,16 @@ pub async fn admit_account_relay(
     tx_hash: &str,
     fee: i64,
 ) -> Result<(), &'static str> {
-    let spent: i64 = sqlx::query_scalar(
-        "SELECT coalesce(sum(fee) FILTER (WHERE created_at > now() - interval '1 day'), 0)::bigint
-         FROM private_relay_jobs",
-    )
-    .fetch_one(db)
-    .await
-    .map_err(|_| "RELAY_UNAVAILABLE")?;
-    limits_ok(0, spent, fee, daily_budget())?;
     let name = day_hash(secret, now() / 86_400, token_hash);
-    sqlx::query(
-        "INSERT INTO private_relay_jobs (session_hash, ip_hash, idempotency_key, channel, tx_hash, fee, status)
-         VALUES ($1, '', $1, 'account-relay', $2, $3, 'signed')",
-    )
-    .bind(&name)
-    .bind(tx_hash)
-    .bind(fee)
-    .execute(db)
-    .await
-    .map_err(|_| "RELAY_UNAVAILABLE")?;
-    purge_jobs(db).await;
-    Ok(())
+    let job = Job {
+        lease: &name,
+        idempotency_key: &name,
+        channel: ACCOUNT_RELAY,
+        tx_hash,
+        fee,
+        lease_token: None,
+    };
+    admit(db, &job).await
 }
 
 /// Day-keyed HMAC: rows can't be matched across days or to the spent-token list.
@@ -610,8 +751,9 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Response {
             };
             let spent = sqlx::query_scalar::<_, i64>(
                 "SELECT coalesce(sum(fee), 0)::bigint FROM private_relay_jobs
-                 WHERE created_at > now() - interval '1 day'",
+                 WHERE created_at > now() - interval '1 day' AND channel <> $1",
             )
+            .bind(ACCOUNT_RELAY)
             .fetch_one(db)
             .await;
             let Ok(spent) = spent else {
@@ -727,7 +869,8 @@ struct SignBody {
     transaction: String,
 }
 
-/// Signs the leased channel's pool transaction after `check_pool_tx`.
+/// Signs the leased channel's pool transaction after `check_pool_tx` and, for
+/// a new one, a simulation.
 pub async fn sign(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
     let ctx = match context(&state, &headers, &body, SIGN_PATH).await {
         Ok(c) => c,
@@ -776,7 +919,6 @@ pub async fn sign(State(state): State<Arc<AppState>>, headers: HeaderMap, body: 
         unreachable!("checked above")
     };
     let hash = relayer::transaction_hash(&v1.tx, &ctx.passphrase);
-    let fee = i64::from(v1.tx.fee);
 
     // Idempotent retry: the same key and transaction signs again without
     // counting twice; the same key with another transaction is refused.
@@ -794,36 +936,26 @@ pub async fn sign(State(state): State<Arc<AppState>>, headers: HeaderMap, body: 
             }
         }
         Ok(None) => {
-            let counts = sqlx::query(
-                "SELECT
-                   count(*) FILTER (WHERE session_hash = $1) AS s,
-                   coalesce(sum(fee) FILTER (WHERE created_at > now() - interval '1 day'), 0)::bigint AS b
-                 FROM private_relay_jobs",
-            )
-            .bind(&ctx.lease)
-            .fetch_one(&ctx.db)
-            .await;
-            let Ok(c) = counts else {
-                return fail("RELAY_UNAVAILABLE", StatusCode::SERVICE_UNAVAILABLE);
+            if let Err((code, status)) = simulate(&state, &v1.tx).await {
+                return fail(code, status);
+            }
+            let job = Job {
+                lease: &ctx.lease,
+                idempotency_key: &req.idempotency_key,
+                channel: &req.channel,
+                tx_hash: &hash,
+                fee: i64::from(v1.tx.fee),
+                lease_token: Some(&req.lease_token),
             };
-            if let Err(code) = limits_ok(c.get("s"), c.get("b"), fee, daily_budget()) {
-                return fail(code, StatusCode::TOO_MANY_REQUESTS);
+            if let Err(code) = admit(&ctx.db, &job).await {
+                let status = match code {
+                    "RELAY_UNAVAILABLE" => StatusCode::SERVICE_UNAVAILABLE,
+                    "LEASE_INVALID" => StatusCode::FORBIDDEN,
+                    "IDEMPOTENCY_CONFLICT" => StatusCode::CONFLICT,
+                    _ => StatusCode::TOO_MANY_REQUESTS,
+                };
+                return fail(code, status);
             }
-            let inserted = sqlx::query(
-                "INSERT INTO private_relay_jobs (session_hash, ip_hash, idempotency_key, channel, tx_hash, fee, status)
-                 VALUES ($1, '', $2, $3, $4, $5, 'signed') ON CONFLICT (session_hash, idempotency_key) DO NOTHING",
-            )
-            .bind(&ctx.lease)
-            .bind(&req.idempotency_key)
-            .bind(&req.channel)
-            .bind(&hash)
-            .bind(fee)
-            .execute(&ctx.db)
-            .await;
-            if inserted.is_err() {
-                return fail("RELAY_UNAVAILABLE", StatusCode::SERVICE_UNAVAILABLE);
-            }
-            purge_jobs(&ctx.db).await;
         }
         Err(_) => return fail("RELAY_UNAVAILABLE", StatusCode::SERVICE_UNAVAILABLE),
     }
@@ -1083,6 +1215,49 @@ mod tests {
             Err("RATE_LIMITED_SESSION")
         );
         assert_eq!(limits_ok(0, 950, 100, 1_000), Err("DAILY_BUDGET_EXHAUSTED"));
+    }
+
+    #[test]
+    fn real_declared_fees_pass_and_padded_ones_do_not() {
+        use stellar_xdr::{
+            ContractDataDurability, LedgerFootprint, LedgerKey, LedgerKeyContractCode,
+            LedgerKeyContractData,
+        };
+        let footprint = |persistent: usize| {
+            let mut keys = vec![
+                LedgerKey::ContractCode(LedgerKeyContractCode {
+                    hash: Hash([1; 32])
+                });
+                3
+            ];
+            let data = LedgerKey::ContractData(LedgerKeyContractData {
+                contract: account(channel()),
+                key: ScVal::Void,
+                durability: ContractDataDurability::Persistent,
+            });
+            keys.extend(vec![data; persistent]);
+            LedgerFootprint {
+                read_only: keys.try_into().unwrap(),
+                read_write: vec![].try_into().unwrap(),
+            }
+        };
+        // (declared, simulated, persistent entries) of Testnet pool transactions;
+        // the simulated fee is the declared one less upstream's margin and bid.
+        for (tx, declared, simulated, persistent) in [
+            ("54416032", 4_932_071, 281_971, 6),
+            ("d4ab5663", 4_986_642, 286_542, 8),
+            ("2f732e5b", 9_835_527, 5_135_427, 8),
+            ("6a770151", 17_725_497, 13_025_397, 8),
+            // The rent was paid by another payment just before we simulated.
+            ("2f732e5b", 9_835_527, 281_971, 8),
+            ("f8c2e0dc", 12_355_519, 203_235, 8),
+        ] {
+            assert!(
+                declared <= max_declared_fee(simulated, &footprint(persistent)),
+                "{tx}"
+            );
+        }
+        assert!(i64::from(MAX_FEE) > max_declared_fee(286_542, &footprint(8)));
     }
 
     #[test]

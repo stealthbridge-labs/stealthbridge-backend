@@ -65,7 +65,7 @@ Pays fees for a `personal-passkey-v1` account (OpenZeppelin `stellar-accounts`) 
 
 ## Hidden-sender relay (`src/private_relay.rs`)
 
-The pool makes every transaction's sender public. For private sends and withdrawals the device builds the transaction with one of our shared channel accounts as sender; this relay checks that it is exactly one `transact` on a locked pool and not a deposit, signs as that channel, and the device submits it. It never sees keys or private amounts.
+The pool makes every transaction's sender public. For private sends and withdrawals the device builds the transaction with one of our shared channel accounts as sender; this relay checks that it is exactly one `transact` on a locked pool and not a deposit, simulates it, refuses it if it would fail or declares far more than it would cost, signs as that channel, and the device submits it. Each relay has its own daily budget. It never sees keys or private amounts.
 
 ## Relay tokens (`src/relay_tokens.rs`)
 

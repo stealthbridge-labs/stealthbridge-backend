@@ -161,6 +161,8 @@ It refuses everything else, including:
 
 The customer's passkey signs the authorisation entries; the relayer only signs the envelope as fee payer. A database advisory lock serialises the relayer's sequence numbers. Fees are capped at 3.5 XLM per transaction.
 
+The hidden-sender relay (`/v1/relay/private/*`) signs a private send or withdrawal only after Stellar has simulated it successfully, and only if its declared fee is close to the simulated one (`SIMULATION_REJECTED`, `FEE_TOO_HIGH`); its cap is 2 XLM. Each relay has a daily budget of its own (`STEALTHBRIDGE_PRIVATE_RELAY_DAILY_BUDGET` each, 1,000 XLM by default).
+
 ## Readiness
 
 `/ready` is `ready` only when the Stellar RPC ledger is fresh **and** the database has every migration in this repository applied, plus the core tables the code needs.

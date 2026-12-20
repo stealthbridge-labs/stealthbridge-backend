@@ -1,5 +1,4 @@
-//! The account relay (passkey accounts) shares the hidden-sender relay's daily
-//! budget. Its callers are anonymous, and its rows name nobody.
+//! The account relay (passkey accounts) has a daily budget of its own. Its callers are anonymous, and its rows name nobody.
 use sqlx::{PgPool, Row};
 use stealthbridge_backend::private_relay::admit_account_relay;
 

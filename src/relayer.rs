@@ -156,7 +156,9 @@ pub fn create_account_tx(
 /// Applies a successful `simulateTransaction` result: resources footprint,
 /// resource fee and (empty) auth. Refuses simulations that require any
 /// authorization, because factory creation must be permissionless.
-fn simulated_resources(sim: &Value) -> Result<(SorobanTransactionData, u32), RelayError> {
+pub(crate) fn simulated_resources(
+    sim: &Value,
+) -> Result<(SorobanTransactionData, u32), RelayError> {
     if sim.get("error").is_some_and(|e| !e.is_null()) {
         return Err(RelayError::Simulation);
     }
