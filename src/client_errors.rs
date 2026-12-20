@@ -7,7 +7,7 @@
 //! addresses and keys of every kind, shielded (`sbz1:`) addresses, hashes and
 //! other long hex, base64 blobs (XDR), seed-phrase-like word runs, URL query
 //! strings and fragments, and every number that could be an amount (a decimal
-//! point, or four or more digits). Versions and the browser family are not
+//! point, four or more digits, or a currency beside it). Versions and the browser family are not
 //! free text: they must match a strict pattern or the report is refused.
 //!
 //! Rate limit: 20 reports per client per hour, keyed by a day-keyed HMAC of
@@ -77,6 +77,11 @@ fn rules() -> &'static [(Regex, &'static str)] {
             r(r"(?i)\b(?:[a-z]{3,8}[ \t,;]+){11,}[a-z]{3,8}\b", "[phrase]"),
             // Amounts: anything with a decimal point or comma between digits, grouped thousands, or 4+ digits.
             r(r"[0-9]+(?:[.,_][0-9]+)+|\.[0-9]+|[0-9]{4,}", "[n]"),
+            // Small whole amounts: a number next to a currency.
+            r(
+                r"(?i)[€$£]\s?[0-9]+|[0-9]+\s?(?:eurc|usdc|xlm|euros?|eur|usd|dollars?|lumens?)\b|\b(?:eurc|usdc|xlm|eur|usd)\s?[0-9]+",
+                "[amount]",
+            ),
         ]
     })
 }
@@ -307,6 +312,18 @@ mod tests {
         ] {
             let out = scrub(input);
             assert!(!out.contains(leaked), "{input:?} -> {out:?}");
+        }
+        // Small whole amounts: only the currency gives them away.
+        for input in [
+            "sent 250 EURC",
+            "250usdc",
+            "5 xlm",
+            "\u{20ac}40",
+            "USDC 250",
+        ] {
+            let out = scrub(input);
+            assert!(out.contains("[amount]"), "{input:?} -> {out:?}");
+            assert!(!out.chars().any(|c| c.is_ascii_digit()), "{out:?}");
         }
         // Small counters and HTTP statuses are kept.
         assert_eq!(scrub("HTTP 502 on attempt 3"), "HTTP 502 on attempt 3");

@@ -103,7 +103,7 @@ Documented in [`api/openapi.yaml`](api/openapi.yaml) (mirrored by the SDK). Ever
 | `GET /v1/wallet/classic-recipient/{address}` | Does a `G…` or `M…` account exist on Testnet (never ownership or asset acceptance) |
 | `GET /v1/wallet/recipient/{address}` | Is a `C…` or `W…` contract instance live (never a smart-wallet or authority claim) |
 | `GET /v1/transactions/{hash}` | Transaction status, ledger and close time from RPC: the only source for "confirmed" |
-| `POST /v1/client-errors` | Privacy-safe client error report `{code, message, route, sdkVersion, appVersion, userAgentFamily?}`. Addresses and keys of every kind, `sbz1:` addresses, long hex, base64 blobs, seed-like word runs, URL queries and any number with a decimal point or 4+ digits are removed before storage; 20 per client per hour; rows deleted after 30 days. Stored in `client_error_reports`; there is no read endpoint (no operator auth exists beyond the metrics token), read it with SQL |
+| `POST /v1/client-errors` | Privacy-safe client error report `{code, message, route, sdkVersion, appVersion, userAgentFamily?}`. Addresses and keys of every kind, `sbz1:` addresses, long hex, base64 blobs, seed-like word runs, URL queries and any number with a decimal point, 4+ digits or a currency beside it are removed before storage; 20 per client per hour; rows deleted after 30 days. Stored in `client_error_reports`; there is no read endpoint (no operator auth exists beyond the metrics token), read it with SQL |
 | `GET /internal/metrics` | Prometheus metrics, `Authorization: Bearer <STEALTHBRIDGE_METRICS_TOKEN>` |
 
 ### Account (called by the frontend BFF, signed per request)
