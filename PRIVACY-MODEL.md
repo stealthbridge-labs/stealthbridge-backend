@@ -53,8 +53,21 @@ The relay takes an anonymous token instead of the signed-in session, so that we 
 | A signed-in device asks for tokens | The wallet address, and blinded values that say nothing about the tokens | How many tokens an HMAC of the address, and one of the IP address, got that day. Deleted the next day |
 | A token is spent | The token and the transaction, with no session, cookie or address | A hash of the token, so that it works once, with no time beside it. Deleted with its key after at most two weeks |
 
+**Published keys.** Every key the relay may sign tokens with this week or last week is listed at `GET /v1/relay/keys` (versioned, the same for everyone, cacheable for five minutes). The SDK checks the key it is given against that list. It comes from the same server, so it protects only if someone else also watches the list: a server that gave one person a key of their own would have to publish it there.
+
 **What we can still see or guess.** The transaction itself, which is public on submission anyway. The time and IP address of each request, at the hosting platform: the same IP address asking for tokens and spending one right after is a strong hint, which is why tokens are fetched ahead of time. The crowd is everyone who was issued tokens with the same weekly key: with few users it is small.
 
 The public can link a passkey account to its recovery wallet in any case: both are in the deployment on Stellar.
+
+## What the ledger shows about the relay's own accounts
+
+A hidden-sender payment is submitted by one of four channel accounts. They are the same four for everyone, so:
+
+- **The channels are recognisable.** The public can tell that a payment went through StealthBridge's relay, when, and through which channel. Not who asked for it.
+- **Their funding points to the operator, not to users.** On Testnet a channel is created by Friendbot. When it runs low, a throwaway account, also funded by Friendbot, is merged into it. That merge pattern links the channels to each other and to one operator. No user account ever pays a channel.
+- **A hidden payment right after a public step is guessable.** If you add funds and a channel submits a payment seconds later, the timing suggests the two belong together. With few users this is strong.
+- **A withdrawal still names the account that receives it**, and the amount.
+
+**How it is checked.** The app's live wallet check (frontend `scripts/wallets/live-run.mjs`, run from `live-browser-check.yml` with `flow=wallets`) sends and withdraws with "Hide my address" on, then asks Horizon for each transaction: who submitted it, who paid its fee, who created that account and who has ever paid it. The check fails if any of them is one of the test users.
 
 The planned event indexer will store only public pool events. It cannot decrypt notes.

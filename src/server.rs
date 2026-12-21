@@ -1348,6 +1348,12 @@ pub fn router(state: AppState) -> Router {
                 .layer(from_fn(crate::relay_tokens::cors)),
         )
         .route(
+            crate::relay_tokens::KEYS_PATH,
+            get(crate::relay_tokens::keys)
+                .options(crate::relay_tokens::preflight)
+                .layer(from_fn(crate::relay_tokens::cors)),
+        )
+        .route(
             crate::relay_tokens::KEY_PATH,
             get(crate::relay_tokens::key)
                 .options(crate::relay_tokens::preflight)
