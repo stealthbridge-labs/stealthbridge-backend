@@ -1158,9 +1158,22 @@ async fn diagnostic_responses(request: Request<Body>, next: Next) -> Response {
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
-        parts
+        // A handler may name a more specific fixed code (e.g. PAYOUT_BEING_PAID);
+        // anything else gets the generic one for its status.
+        let specific = parts
             .headers
-            .insert("x-error-code", HeaderValue::from_static(code));
+            .get("x-error-code")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                (1..=48).contains(&v.len())
+                    && v.bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            });
+        if !specific {
+            parts
+                .headers
+                .insert("x-error-code", HeaderValue::from_static(code));
+        }
         warn!(event = "api.request_failed", trace_id = %trace_id, status = status.as_u16(), "Public API request failed");
         Response::from_parts(parts, Body::from(payload))
     } else {

@@ -104,8 +104,10 @@ impl From<sqlx::Error> for PayoutError {
 impl IntoResponse for PayoutError {
     fn into_response(self) -> Response {
         if self == Self::BeingPaid {
+            // The error middleware replaces bodies; this header is what reaches the app.
             return (
                 StatusCode::CONFLICT,
+                [("x-error-code", "PAYOUT_BEING_PAID")],
                 Json(json!({ "code": "PAYOUT_BEING_PAID" })),
             )
                 .into_response();
