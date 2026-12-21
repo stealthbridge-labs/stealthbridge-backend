@@ -33,6 +33,8 @@ const LIFETIME: i64 = 7 * 86_400;
 pub const MAX_BATCH: usize = 50;
 const MAX_OPEN: i64 = 500;
 const PAGE: i64 = 200;
+/// How long one device's claim to pay a payout lasts.
+const CLAIM_SECS: i64 = 600;
 
 #[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +69,13 @@ pub enum Action {
         organization_id: Uuid,
         ids: Vec<Uuid>,
     },
+    /// The approver's device is about to pay: no other device may for a while.
+    Claim {
+        organization_id: Uuid,
+        id: Uuid,
+        /// Random, 64 hex characters, kept by the paying device.
+        claim: String,
+    },
     /// The approver's browser sent the payment: which transaction to look for.
     Submitted {
         organization_id: Uuid,
@@ -80,6 +89,8 @@ pub enum PayoutError {
     Invalid,
     Forbidden,
     Conflict,
+    /// Another device holds the claim to pay this payout.
+    BeingPaid,
     Unavailable,
 }
 impl From<sqlx::Error> for PayoutError {
@@ -92,10 +103,17 @@ impl From<sqlx::Error> for PayoutError {
 }
 impl IntoResponse for PayoutError {
     fn into_response(self) -> Response {
+        if self == Self::BeingPaid {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "code": "PAYOUT_BEING_PAID" })),
+            )
+                .into_response();
+        }
         match self {
             Self::Invalid => StatusCode::BAD_REQUEST,
             Self::Forbidden => StatusCode::FORBIDDEN,
-            Self::Conflict => StatusCode::CONFLICT,
+            Self::Conflict | Self::BeingPaid => StatusCode::CONFLICT,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         }
         .into_response()
@@ -148,6 +166,9 @@ pub async fn act(
         Action::Cancel {
             organization_id, ..
         } => (*organization_id, "cancel", Permission::CreateDraft),
+        Action::Claim {
+            organization_id, ..
+        } => (*organization_id, "claim", Permission::ApproveIntent),
         Action::Submitted {
             organization_id, ..
         } => (*organization_id, "submitted", Permission::ApproveIntent),
@@ -275,6 +296,49 @@ pub async fn act(
                 return Err(PayoutError::Conflict);
             }
             (ids.clone(), status)
+        }
+        Action::Claim { id, claim, .. } => {
+            if claim.len() != 64
+                || !claim
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(PayoutError::Invalid);
+            }
+            // Only the approver, while it can still be paid.
+            let payable: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM business_payouts WHERE organization_id=$1 AND id=$2 AND decided_by=$3
+                 AND ((status='approved' AND expires_at_unix>$4) OR status='failed') FOR UPDATE)",
+            )
+            .bind(organization)
+            .bind(id)
+            .bind(account)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !payable {
+                return Err(PayoutError::Conflict);
+            }
+            // And only if no other device holds a claim that is still running.
+            let claimed = sqlx::query(
+                "INSERT INTO business_payout_claims(organization_id,payout_id,claim,paying_until_unix)
+                 VALUES($1,$2,$3,$4)
+                 ON CONFLICT(organization_id,payout_id) DO UPDATE SET claim=EXCLUDED.claim,
+                   paying_until_unix=EXCLUDED.paying_until_unix
+                 WHERE business_payout_claims.paying_until_unix<=$5 OR business_payout_claims.claim=EXCLUDED.claim",
+            )
+            .bind(organization)
+            .bind(id)
+            .bind(claim)
+            .bind(now + CLAIM_SECS)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if claimed != 1 {
+                return Err(PayoutError::BeingPaid);
+            }
+            (vec![*id], "claimed")
         }
         Action::Submitted { id, tx_hash, .. } => {
             if !crate::transaction::valid_hash(tx_hash) {
@@ -405,17 +469,23 @@ pub async fn post_payouts(
     | Action::Cancel {
         organization_id, ..
     }
+    | Action::Claim {
+        organization_id, ..
+    }
     | Action::Submitted {
         organization_id, ..
     }) = &action;
-    crate::webhook_delivery::dispatch(
-        pool,
-        &state,
-        *organization_id,
-        Kind::Payout.event(),
-        json!({ "ids": ids, "status": status }),
-    )
-    .await;
+    // A claim changes nobody's view of the payout: no event.
+    if status != "claimed" {
+        crate::webhook_delivery::dispatch(
+            pool,
+            &state,
+            *organization_id,
+            Kind::Payout.event(),
+            json!({ "ids": ids, "status": status }),
+        )
+        .await;
+    }
     if status == "submitted" {
         let _ =
             pool_evidence::check(pool, &state, Kind::Payout, *organization_id, ids[0], now).await;
