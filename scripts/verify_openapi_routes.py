@@ -21,6 +21,7 @@ INTERNAL = {
     ("get", "/v1/jobs/webhook-retries"): "scheduled webhook retries, needs the cron secret",
     ("post", "/v1/jobs/webhook-retries"): "scheduled webhook retries, needs the cron secret",
     ("get", "/v1/relay/tokens/key"): "relay token key, read by the SDK",
+    ("get", "/v1/relay/keys"): "every published relay token key, read by the SDK",
     ("get", "/internal/organizations/reviews"): "operator review queue, needs a reviewer token",
     ("post", "/internal/organizations/reviews"): "operator decision, needs a reviewer token",
     ("post", "/v1/relay/private/top-up"): "scheduled Testnet top-up, needs a token",

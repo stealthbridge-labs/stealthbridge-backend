@@ -65,7 +65,10 @@ pub const PRIVATE_POOLS: [&str; 3] = [
 /// after a quiet spell declares up to 7 XLM, which a 2 XLM cap refused.
 /// `max_declared_fee` is the tighter limit for each transaction.
 pub const MAX_FEE: u32 = 100_000_000;
-pub const LEASE_SECS: i64 = 300;
+/// How long a lease holds a channel. Short, so tokens can't hold all four for
+/// long: each lease costs one anonymous token, and tokens are limited per
+/// account and per IP address each day. The SDK proves and submits within it.
+pub const LEASE_SECS: i64 = 120;
 /// Transactions one relay token may have signed: the payment and its rebuilds.
 pub const MAX_PER_LEASE: i64 = 4;
 /// Default daily budget of each relay across all users, in stroops (1,000 XLM).

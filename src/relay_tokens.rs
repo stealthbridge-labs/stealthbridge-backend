@@ -19,7 +19,9 @@
 //! **Keys** last one week for issuing and one more for spending; the private
 //! key is sealed in the database. A server could single out a user by giving
 //! them a key of their own, so the key is served at a public address the
-//! device reads without its session (`KEY_PATH`).
+//! device reads without its session (`KEY_PATH`). Every spendable key is also
+//! listed at `KEYS_PATH`, the same for everyone and cacheable, so the SDK, and
+//! anyone watching, can check that the key it was given is the published one.
 //!
 //! **Still visible to us**: the transaction, its time, and the IP address at
 //! the hosting platform. A token fetched moments before it is spent can be
@@ -49,6 +51,8 @@ use std::{
 };
 
 pub const KEY_PATH: &str = "/v1/relay/tokens/key";
+/// Every key a token may be signed with right now, in one public, cacheable list.
+pub const KEYS_PATH: &str = "/v1/relay/keys";
 pub const ISSUE_PATH: &str = "/v1/relay/tokens/issue";
 pub const TOKEN_HEADER: &str = "x-stealthbridge-relay-token";
 const DOMAIN: &str = "stealthbridge-relay-tokens-v1";
@@ -187,6 +191,55 @@ pub async fn key(State(state): State<Arc<AppState>>) -> Response {
         .into_response(),
         Err(refusal) => fail(refusal),
     }
+}
+
+/// GET: every key tokens may be issued or spent with now (this week's and
+/// last week's), versioned and cacheable. No session.
+pub async fn keys(State(state): State<Arc<AppState>>) -> Response {
+    let Some(db) = state.db.as_ref() else {
+        return fail(UNAVAILABLE);
+    };
+    let now = now();
+    // Makes sure this week's key exists before listing.
+    if let Err(refusal) = current_key(db, &state, now).await {
+        return fail(refusal);
+    }
+    let rows = sqlx::query(
+        "SELECT key_id, week, public_der FROM relay_token_keys WHERE week BETWEEN $1 AND $2 ORDER BY week, key_id",
+    )
+    .bind(now / WEEK - 1)
+    .bind(now / WEEK)
+    .fetch_all(db)
+    .await;
+    let Ok(rows) = rows else {
+        return fail(UNAVAILABLE);
+    };
+    let mut keys = Vec::new();
+    for row in rows {
+        let (id, week, der): (String, i64, Vec<u8>) =
+            (row.get("key_id"), row.get("week"), row.get("public_der"));
+        let Ok(public) = PublicKeySha384PSSDeterministic::from_der(&der) else {
+            return fail(UNAVAILABLE);
+        };
+        keys.push(json!({
+            "keyId": id,
+            "n": hex::encode(public.components().n()),
+            "e": shortest(&public.components().e()),
+            "issueUntilUnix": (week + 1) * WEEK,
+            "spendUntilUnix": (week + 2) * WEEK,
+        }));
+    }
+    let mut response = Json(json!({
+        "version": 1,
+        "algorithm": "RSABSSA-SHA384-PSS-Deterministic",
+        "keys": keys,
+    }))
+    .into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=300"),
+    );
+    response
 }
 
 // ------------------------------------------------------------- issuing

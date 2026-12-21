@@ -53,6 +53,8 @@ The relay takes an anonymous token instead of the signed-in session, so that we 
 | A signed-in device asks for tokens | The wallet address, and blinded values that say nothing about the tokens | How many tokens an HMAC of the address, and one of the IP address, got that day. Deleted the next day |
 | A token is spent | The token and the transaction, with no session, cookie or address | A hash of the token, so that it works once, with no time beside it. Deleted with its key after at most two weeks |
 
+**Published keys.** Every key the relay may sign tokens with this week or last week is listed at `GET /v1/relay/keys` (versioned, the same for everyone, cacheable for five minutes). The SDK checks the key it is given against that list. It comes from the same server, so it protects only if someone else also watches the list: a server that gave one person a key of their own would have to publish it there.
+
 **What we can still see or guess.** The transaction itself, which is public on submission anyway. The time and IP address of each request, at the hosting platform: the same IP address asking for tokens and spending one right after is a strong hint, which is why tokens are fetched ahead of time. The crowd is everyone who was issued tokens with the same weekly key: with few users it is small.
 
 The public can link a passkey account to its recovery wallet in any case: both are in the deployment on Stellar.
