@@ -14,10 +14,17 @@
 
 </div>
 
+## Demo
+
+[![StealthBridge demo: private stablecoin payments on Stellar Testnet](https://img.youtube.com/vi/QFb6yyijFn4/hqdefault.jpg)](https://www.youtube.com/watch?v=QFb6yyijFn4)
+
+Watch the product demo on YouTube (Stellar Testnet, test assets only).
+
 ---
 
 ## Contents
 
+- [Demo](#demo)
 - [What this is](#what-this-is)
 - [What it never does](#what-it-never-does)
 - [Status](#status)
@@ -47,9 +54,10 @@ Private payments are proven and submitted on the customer's device through the [
 - **Organisations:** businesses, members, roles (owner, admin, operator, approver, viewer) and invitations, with tenant isolation.
 - **Saved recipients:** a label and a Stellar address per contact.
 - **Public chain reads:** does a recipient account or contract exist; what is a transaction's status on Stellar RPC; how fresh is the ledger.
-- **A scoped fee relay** for OpenZeppelin passkey accounts (Phase 1b).
-- **Fintech integration:** hashed API credentials and webhook endpoints per organisation (Phase 3).
-- **Next (Phase 1):** an archive of public shielded-pool events, so devices can find their notes after Stellar RPC's ~7-day event window.
+- **A scoped fee relay** for OpenZeppelin passkey accounts, and a hidden-sender relay that submits private sends and withdrawals from shared accounts.
+- **Business payouts:** maker-checker requests, approvals by another member, and a one-device-at-a-time paying claim.
+- **Fintech integration:** hashed API credentials, payment records checked against the ledger, and signed webhooks per organisation.
+- **History archive:** public shielded-pool events kept in Postgres (Neon), so devices can find their notes after Stellar RPC's ~7-day event window. It is our own service, not part of upstream.
 
 ## What it never does
 
@@ -65,12 +73,14 @@ Private payments are proven and submitted on the customer's device through the [
 | Health, readiness, per-feature readiness, Testnet ledger, transaction status, recipient checks | **Live** |
 | Profiles, organizations, team, invitations and business registration | **Available** where enabled by deployment configuration and database schema |
 | Saved recipients/beneficiaries | Feature-gated; check live feature readiness before relying on it |
-| Fee relay for passkey accounts, allowing the three current Testnet pools | **Deployed**, used from Phase 1b |
-| `private_payments` | Feature readiness may report **`"testnet"`** for the client-side Personal rail; the backend does not submit customer private payments |
-| Event archive (indexer) | Phase 1, needs a persistent host |
-| Maker-checker approvals over private sends | Phase 2 |
+| Fee relay for passkey accounts, allowing the three pools pinned in the privacy lock (XLM, EURC, USDC) | **Deployed** (Testnet) |
+| Hidden-sender relay (`/v1/relay/private/*`) with blind-signed relay tokens | **Deployed** (Testnet). Four Friendbot-funded channel accounts submit private sends and withdrawals; the customer's own proof and signatures are unchanged |
+| `private_payments` | Feature readiness reports **`"testnet"`** for the client-side Personal rail; the backend does not prove or decide customer private payments |
+| History archive (`/v1/history*`) | **Live** on Vercel + Neon. Archive runs are scheduled daily by Vercel Cron and hourly by the `history-archive` GitHub workflow (GitHub starts scheduled runs less often than that in practice) |
+| Business payouts: maker-checker requests, approval by another member, paying claim | **Built** and deployed. No payout has been paid end to end on Testnet through the live site yet |
+| Payment records for fintechs (`/v1/payments`) | **Built** and deployed; `sent` comes only from the ledger |
 
-**Live deployment check (2026-12-02):** `/ready` returned `status: "ready"`, `stellar_rpc: "connected"`, `database: "connected"`, and `payments: "disabled"`. `/v1/diagnostics/features` reported `private_payments: "testnet"`, `relay: "configured"`, and `account_beneficiaries: "disabled"`. These are observations at the time checked, not a promise that every payment workflow is available. Service readiness confirms dependencies and schema, while `payments: "disabled"` means this backend does not execute customer payments. Recheck the live endpoints for current state.
+**Live deployment check (2026-12-22):** `/ready` returned `status: "ready"`, `stellar_rpc: "connected"`, `database: "connected"`, and `payments: "disabled"`. `/v1/diagnostics/features` reported `private_payments: "testnet"`, `relay: "configured"`, and `account_beneficiaries: "disabled"`. `/v1/relay/private/status` reported 4 channels, none under the top-up threshold. `/v1/history/health` reported `ready: true`, about 1,600 ledgers (a little over two hours) behind the latest ledger. These are observations at the time checked, not a promise that every payment workflow is available. Service readiness confirms dependencies and schema, while `payments: "disabled"` means this backend does not execute customer payments. Recheck the live endpoints for current state.
 
 ## Try the live API
 
@@ -90,7 +100,7 @@ Open `/` in a browser for a short landing page; API clients get JSON.
 
 ### Public, read-only
 
-Documented in [`api/openapi.yaml`](api/openapi.yaml) (mirrored by the SDK). Every route is `GET` (except the reviewed history JSON-RPC and client error report), uncached, and rate-limited per client for RPC-backed reads (60 per minute by default, at most 120; at most 16 RPC calls in flight).
+Documented in [`api/openapi.yaml`](api/openapi.yaml) (mirrored by the SDK). Every route here is `GET` except the history JSON-RPC and the client error report. RPC-backed reads are rate-limited per client (60 per minute by default, at most 120; at most 16 RPC calls in flight).
 
 | Route | Answers |
 | --- | --- |
@@ -99,12 +109,41 @@ Documented in [`api/openapi.yaml`](api/openapi.yaml) (mirrored by the SDK). Ever
 | `GET /v1/diagnostics` | Dependency diagnostics without secrets or SQL errors |
 | `GET /v1/diagnostics/features` | Which features this deployment can actually run, from schema and configuration evidence |
 | `GET /v1/network` | Latest Testnet ledger, from RPC |
+| `GET /v1/relay/keys` | The relay token keys valid now (this week's and last week's), so a client can check the key it was given is the one everyone gets |
+| `GET /v1/relay/tokens/key` | The current relay token public key |
+| `POST /v1/history` | Read-only JSON-RPC (`getEvents`, `getLatestLedger`) over the history archive, for devices finding their notes |
+| `GET /v1/history/health` | Archive progress: archived tip and lag in ledgers. No addresses |
+| `GET /v1/history/pools` | Deposit count per private pool, from public chain data |
 | `GET /v1/relay/private/status` | Hidden-sender relay health: configured, channel count, channels under the top-up threshold, lowest channel balance, last-24-hour fees against the daily budget. Counts and XLM only, never addresses |
 | `GET /v1/wallet/classic-recipient/{address}` | Does a `G…` or `M…` account exist on Testnet (never ownership or asset acceptance) |
 | `GET /v1/wallet/recipient/{address}` | Is a `C…` or `W…` contract instance live (never a smart-wallet or authority claim) |
 | `GET /v1/transactions/{hash}` | Transaction status, ledger and close time from RPC: the only source for "confirmed" |
-| `POST /v1/client-errors` | Privacy-safe client error report `{code, message, route, sdkVersion, appVersion, userAgentFamily?}`. Addresses and keys of every kind, `sbz1:` addresses, long hex, base64 blobs, seed-like word runs, URL queries and any number with a decimal point, 4+ digits or a currency beside it are removed before storage; 20 per client per hour; rows deleted after 30 days. Stored in `client_error_reports`; there is no read endpoint (no operator auth exists beyond the metrics token), read it with SQL |
+| `POST /v1/client-errors` | Privacy-safe client error report `{code, message, route, sdkVersion, appVersion, userAgentFamily?}`. Addresses and keys of every kind, `sbz1:` addresses, long hex, base64 blobs, seed-like word runs, URL queries and any number with a decimal point, 4+ digits or a currency beside it are removed before storage; 20 per client per hour; rows deleted after 30 days. Stored in `client_error_reports`; there is no read endpoint; read it with SQL |
 | `GET /internal/metrics` | Prometheus metrics, `Authorization: Bearer <STEALTHBRIDGE_METRICS_TOKEN>` |
+
+### Payment API (organisation API key)
+
+| Route | Methods | Purpose |
+| --- | --- | --- |
+| `/v1/payments` | GET, POST | List payment records; create one (idempotent by your id) |
+| `/v1/payments/{id}` | GET | One record and its status |
+| `/v1/payments/{id}/transaction` | POST | Name the transaction that paid it; `sent` only once the ledger confirms it on the asset's pool |
+
+### Hidden-sender relay (relay token, no session)
+
+| Route | Methods | Purpose |
+| --- | --- | --- |
+| `/v1/relay/private/lease` | POST | Lease a free channel account for a short time |
+| `/v1/relay/private/sign` | POST | Sign the leased channel's pool transaction as submitter, after checks and a successful simulation |
+| `/v1/relay/private/release` | POST | End a lease early |
+
+### Scheduled jobs (`Authorization: Bearer $CRON_SECRET`)
+
+| Route | Methods | Purpose |
+| --- | --- | --- |
+| `/v1/history/archive` | GET, POST | One bounded archive run |
+| `/v1/jobs/webhook-retries` | GET, POST | Retry due webhook deliveries |
+| `/v1/relay/private/top-up` | POST | Testnet only: top up relay channels under 100 XLM from Friendbot |
 
 ### Account (called by the frontend BFF, signed per request)
 
@@ -112,6 +151,7 @@ Documented in [`api/openapi.yaml`](api/openapi.yaml) (mirrored by the SDK). Ever
 | --- | --- | --- |
 | `/v1/account/profile` | GET, PATCH | Display name, use, country of residence |
 | `/v1/account/directory` | GET | Organisations the account belongs to, with role |
+| `/v1/account/sessions` | GET, POST | Signed-in sessions; sign out everywhere |
 | `/v1/account/business-onboarding` | GET, POST, PATCH, DELETE | Create a business workspace (active on Testnet, never "verified"), rename it, delete a single-member one |
 | `/v1/account/team-invites` | GET, POST | Invite by Stellar address or single-use link; accept, revoke |
 | `/v1/account/organizations/{id}/team` | GET, POST | Members (owners and admins); change a role or remove a member |
@@ -121,10 +161,10 @@ Documented in [`api/openapi.yaml`](api/openapi.yaml) (mirrored by the SDK). Ever
 | `/v1/business/webhooks/deliveries` | GET | Latest delivery attempts for one endpoint |
 | `/v1/business/webhooks/failed` | GET, POST | Events not delivered yet, waiting for a retry or dead-lettered (owners and admins); send one again now |
 | `/v1/business/api-credentials` | GET, POST, DELETE | Issue and revoke API credentials; only a SHA-256 hash is stored |
-| `/v1/business/payouts` | GET, POST | Payout requests: create (up to 50 at once), approve, reject, cancel, and name the transaction the approver sent |
+| `/v1/business/payouts` | GET, POST | Payout requests: create (up to 50 at once), approve, reject, cancel, claim (one device pays at a time) and name the transaction the approver sent |
 | `/v1/account/anchor-transfers` | GET, PUT | Cash-in and cash-out ids and statuses, as the customer's app reports them |
 | `/internal/organizations/reviews` | GET, POST | Operators activate, reject or suspend organisations (reviewer token) |
-| `/v1/relay/tokens/issue` | POST | Blind-sign a batch of relay tokens for the signed-in account; `GET /v1/relay/tokens/key` is the public key |
+| `/v1/relay/tokens/issue` | POST | Blind-sign a batch of relay tokens for the signed-in account |
 | `/v1/account/smart-accounts/oz/relay` | POST | Fee relay for OpenZeppelin passkey accounts |
 
 Errors use one envelope: `{"error":{"code":"…","message":"…"},"trace_id":"…"}` with stable codes (`INVALID_REQUEST`, `UNAUTHORIZED`, `NOT_FOUND`, `RATE_LIMITED`, `DEPENDENCY_UNAVAILABLE`, …). New codes are appended, never renumbered.
@@ -260,12 +300,15 @@ src/
   webhook_delivery.rs    webhook signing secrets, signatures, address policy and delivery
   authz.rs, org_auth.rs  roles, permissions, membership checks, organisation login challenges
   feature_readiness.rs   /v1/diagnostics/features
-  oz_relay.rs, relayer.rs   scoped fee relay
+  oz_relay.rs, relayer.rs   scoped fee relay for passkey accounts
+  private_relay.rs, relay_tokens.rs   hidden-sender relay channels and blind-signed relay tokens
+  account_sessions.rs, client_errors.rs
   transaction.rs, wallet.rs, b64.rs   RPC transaction projection, StrKey parsing, strict base64
   bin/migrate.rs         the only way migrations are applied
 api/
-  axum.rs                Vercel serverless entry point
-  openapi.yaml           public read-only API
+  axum.rs                Vercel serverless entry point (Rust)
+  history*.mjs, _history/   history archive service (Node, Neon)
+  openapi.yaml           public API
 migrations/              SQLx migrations
 scripts/                 migration and OpenAPI guards, runtime probes
 tests/                   integration tests against an isolated Postgres
@@ -284,7 +327,7 @@ python3 scripts/verify_openapi_routes.py
 for t in scripts/test_*.py; do python3 -m unittest $t; done
 ```
 
-94 Rust tests, including:
+The Rust tests include:
 - signature binding to account, method, path, body, time and nonce;
 - relay allow and refuse cases, including mainnet;
 - tenant isolation and membership authorisation;
@@ -296,7 +339,7 @@ Never point tests at the production or preview database: they share one store.
 
 ## Deployment
 
-Pushes to `main` deploy to Vercel as one serverless function (`vercel.json` rewrites every path to `api/axum`). The process is stateless; nothing runs in the background there. The Phase 1 event archive therefore needs a persistent host, chosen by the owner.
+Pushes to `main` deploy to Vercel. `vercel.json` sends `/v1/history*` to the Node history functions (`api/history*.mjs`) and every other path to one Rust function (`api/axum`). The functions are stateless; scheduled work (history archive, webhook retries) runs through Vercel Cron and GitHub Actions calling the job routes above.
 
 ## Roadmap
 
